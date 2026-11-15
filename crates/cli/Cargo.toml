@@ -1,0 +1,19 @@
+[package]
+name = "fcp-cli"
+description = "Inbound/outbound FCP fake-TCP, FUDP-over-UDP and UDP datagram transport CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+fcp.workspace = true
+fcp-engine.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

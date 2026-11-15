@@ -1,0 +1,20 @@
+[package]
+name = "fcp-ffi"
+description = "C foreign function interface for fcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[build-dependencies]
+cbindgen = "0.29"
+
+[dependencies]
+fcp-abi = { workspace = true }
+parking_lot.workspace = true
+
+[lints]
+workspace = true

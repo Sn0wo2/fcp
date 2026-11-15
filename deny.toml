@@ -1,0 +1,10 @@
+[graph]
+all-features = true
+
+[licenses]
+# `windivert-sys` (the Windows FCP backend binding) is LGPL-3.0-or-later. It
+# is dynamically linked against the unmodified, official pre-built WinDivert
+# library/driver (see vendor/windivert/README.md), and the full WinDivert
+# license text ships in vendor/windivert/WINDIVERT-LICENSE.txt, which satisfies
+# the LGPL terms for binary distribution.
+allow = ["Apache-2.0", "MIT", "MPL-2.0", "Unicode-3.0", "Unlicense", "Zlib", "0BSD", "ISC", "BSD-2-Clause", "LGPL-3.0-or-later"]

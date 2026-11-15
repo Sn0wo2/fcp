@@ -1,0 +1,18 @@
+[package]
+name = "fcp-engine"
+description = "Config-driven routing engine running inbound and outbound transports over fcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fcp.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

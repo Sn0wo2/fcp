@@ -1,0 +1,17 @@
+[package]
+name = "fcp-abi"
+description = "Shared implementation for the fcp FFI and future language bindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fcp-engine = { workspace = true }
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true
