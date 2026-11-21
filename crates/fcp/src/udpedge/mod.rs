@@ -30,7 +30,7 @@ struct SessionEntry {
 pub(crate) struct InboundListener {
     accept_rx: mpsc::Receiver<BoxDatagram>,
     sessions: Arc<Mutex<HashMap<SocketAddr, SessionEntry>>>,
-    _dispatcher: JoinHandle<()>,
+    dispatcher: JoinHandle<()>,
 }
 
 impl InboundListener {
@@ -82,8 +82,11 @@ impl InboundListener {
                                 let recv = {
                                     let mut map = sessions.lock();
                                     if map.len() >= max_connections {
-                                        trace!("udp inbound at capacity");
-                                        continue;
+                                        map.retain(|_, entry| !entry.recv.is_closed());
+                                        if map.len() >= max_connections {
+                                            trace!("udp inbound at capacity");
+                                            continue;
+                                        }
                                     }
                                     let recv = DgRecv::new();
                                     map.insert(
@@ -118,7 +121,7 @@ impl InboundListener {
         Ok(Self {
             accept_rx,
             sessions,
-            _dispatcher: dispatcher,
+            dispatcher,
         })
     }
 
@@ -132,6 +135,6 @@ impl Drop for InboundListener {
         for entry in self.sessions.lock().values_mut() {
             entry.recv.close();
         }
-        self._dispatcher.abort();
+        self.dispatcher.abort();
     }
 }

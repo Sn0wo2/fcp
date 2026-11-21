@@ -249,9 +249,7 @@ name = "fcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "etherparse",
- "internet-checksum",
  "libc",
  "libloading 0.9.1",
  "parking_lot",
@@ -282,7 +280,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "fcp",
  "fcp-engine",
  "tokio",
  "tokio-util",
@@ -391,12 +388,6 @@ dependencies = [
  "equivalent",
  "hashbrown",
 ]
-
-[[package]]
-name = "internet-checksum"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc6d6206008e25125b1f97fbe5d309eb7b85141cf9199d52dbd3729a1584dd16"
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -812,7 +803,6 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
- "bytes",
  "libc",
  "mio",
  "pin-project-lite",

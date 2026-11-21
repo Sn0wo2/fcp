@@ -2,16 +2,21 @@ use std::{
     ffi::{CString, c_void},
     io,
     mem::size_of,
-    net::SocketAddr,
-    sync::atomic::{AtomicBool, Ordering},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, bail};
+use etherparse::SlicedPacket;
 use libloading::Library;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, HANDLE};
 
+use super::Wire;
 use crate::{
-    rawtcp::{Segment, Wire, fake_tcp},
+    rawtcp::fake_tcp::{self, Segment},
     utils::{SEND_RETRY_DELAY, UDP_BUFFER},
 };
 
@@ -50,13 +55,26 @@ fn symbol<T: Copy>(library: &Library, name: &[u8], label: &str) -> Result<T> {
         .with_context(|| format!("{label} is missing from WinDivert.dll"))?)
 }
 
-const WINDIVERT_OUTBOUND: u32 = 1 << 17;
-const WINDIVERT_IMPOSTOR: u32 = 1 << 19;
+fn endpoint_filter(family: &str, endpoint: SocketAddr) -> String {
+    let port = endpoint.port();
+    if endpoint.ip().is_unspecified() {
+        format!("(tcp.SrcPort == {port} or tcp.DstPort == {port})")
+    } else {
+        let ip = match endpoint.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => Ipv6Addr::from(ip.segments()).to_string(),
+        };
+        format!(
+            "((tcp.SrcPort == {port} and {family}.SrcAddr == {ip}) or \
+             (tcp.DstPort == {port} and {family}.DstAddr == {ip}))"
+        )
+    }
+}
 
 unsafe impl Send for WireImpl {}
 unsafe impl Sync for WireImpl {}
 
-pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
+pub(crate) fn open_wire(local: SocketAddr, remote: SocketAddr) -> Result<Arc<dyn Wire>> {
     let library_path = std::env::current_exe()
         .context("failed to resolve the FCP executable path")?
         .with_file_name("WinDivert.dll");
@@ -69,11 +87,11 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
         close: symbol(&library, b"WinDivertClose\0", "WinDivertClose")?,
         _library: library,
     };
-    let family = if address.is_ipv6() { "ipv6" } else { "ip" };
+    let family = if local.is_ipv6() { "ipv6" } else { "ip" };
     let filter = CString::new(format!(
-        "{family} and tcp and (tcp.DstPort == {} or tcp.SrcPort == {})",
-        address.port(),
-        address.port()
+        "{family} and tcp and {} and {}",
+        endpoint_filter(family, local),
+        endpoint_filter(family, remote)
     ))
     .context("failed to build the FCP WinDivert filter")?;
     let handle = unsafe { (api.open)(filter.as_ptr(), 0, 0, 0) };
@@ -85,22 +103,18 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
         }
         if code.is_some_and(|code| code == ERROR_FILE_NOT_FOUND.0 as i32) {
             bail!(
-                "WinDivert.dll or {} not found next to the executable: {error}",
-                if cfg!(target_arch = "x86") {
-                    "WinDivert32.sys"
-                } else {
-                    "WinDivert64.sys"
-                }
+                "WinDivert.dll or the WinDivert driver (WinDivert64.sys on 64-bit Windows, \
+                 WinDivert32.sys on 32-bit Windows) not found next to the executable: {error}"
             );
         }
         return Err(error).context("failed to open the FCP WinDivert handle");
     }
-    Ok(WireImpl {
+    Ok(Arc::new(WireImpl {
         api,
         handle,
         stopped: AtomicBool::new(false),
-        endpoint: address,
-    })
+        endpoint: local,
+    }))
 }
 
 impl Wire for WireImpl {
@@ -112,7 +126,7 @@ impl Wire for WireImpl {
             ));
         }
         let mut address = WinDivertAddress::default();
-        address.bitfields |= WINDIVERT_OUTBOUND;
+        address.bitfields |= 1 << 17;
         self.inject(packet, &address)
     }
 
@@ -145,13 +159,23 @@ impl Wire for WireImpl {
                 continue;
             };
             let packet = &buffer[..received];
-            let segment = fake_tcp::parse_ip(packet);
-            let outbound = address.bitfields & WINDIVERT_OUTBOUND != 0;
-            let impostor = address.bitfields & WINDIVERT_IMPOSTOR != 0;
+            let segment = SlicedPacket::from_ip(packet)
+                .ok()
+                .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, 0));
+            let outbound = address.bitfields & (1 << 17) != 0;
+            let loopback = address.bitfields & (1 << 18) != 0;
+            let impostor = address.bitfields & (1 << 19) != 0;
+            let endpoint = self.endpoint;
             let owned = segment.as_ref().is_some_and(|segment| {
-                let candidate = if outbound { segment.src } else { segment.dst };
-                candidate.port() == self.endpoint.port()
-                    && (self.endpoint.ip().is_unspecified() || candidate.ip() == self.endpoint.ip())
+                let matches_local = |candidate: &SocketAddr| {
+                    candidate.port() == endpoint.port()
+                        && (endpoint.ip().is_unspecified() || candidate.ip() == endpoint.ip())
+                };
+                if loopback {
+                    matches_local(&segment.src) || matches_local(&segment.dst)
+                } else {
+                    matches_local(if outbound { &segment.src } else { &segment.dst })
+                }
             });
             if owned {
                 return segment;

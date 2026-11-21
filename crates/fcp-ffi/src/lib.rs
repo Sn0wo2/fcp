@@ -4,7 +4,7 @@ use std::{
     ffi::{CString, c_char},
     ptr, slice, str,
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -38,7 +38,8 @@ pub enum fcp_ffi_status {
     InternalError = 4,
 }
 
-static TRANSPORTS: OnceLock<Mutex<HashMap<fcp_ffi_handle, Arc<abi::Transport>>>> = OnceLock::new();
+static TRANSPORTS: LazyLock<Mutex<HashMap<fcp_ffi_handle, Arc<abi::Transport>>>> =
+    LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -130,10 +131,7 @@ pub unsafe extern "C" fn fcp_ffi_start(
                     "handle space exhausted",
                 ));
             }
-            TRANSPORTS
-                .get_or_init(Mutex::default)
-                .lock()
-                .insert(id, transport);
+            TRANSPORTS.lock().insert(id, transport);
             Ok(id)
         }),
         |handle| unsafe { out_handle.write(handle) },
@@ -143,7 +141,6 @@ pub unsafe extern "C" fn fcp_ffi_start(
 #[unsafe(no_mangle)]
 pub extern "C" fn fcp_ffi_transport_state(handle: fcp_ffi_handle) -> fcp_ffi_state {
     TRANSPORTS
-        .get_or_init(Mutex::default)
         .lock()
         .get(&handle)
         .map_or(fcp_ffi_state::Unknown, |transport| {
@@ -159,10 +156,7 @@ pub extern "C" fn fcp_ffi_transport_state(handle: fcp_ffi_handle) -> fcp_ffi_sta
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn fcp_ffi_stop(handle: fcp_ffi_handle) -> fcp_ffi_status {
-    let transport = TRANSPORTS
-        .get_or_init(Mutex::default)
-        .lock()
-        .remove(&handle);
+    let transport = TRANSPORTS.lock().remove(&handle);
     let Some(transport) = transport else {
         return fail(&abi::Error::new(
             abi::STATUS_INVALID_HANDLE,
@@ -186,7 +180,6 @@ pub unsafe extern "C" fn fcp_ffi_error(
     }
     unsafe { out_error.write(ptr::null()) };
     let result = TRANSPORTS
-        .get_or_init(Mutex::default)
         .lock()
         .get(&handle)
         .map(|transport| transport.error())

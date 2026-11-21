@@ -11,26 +11,10 @@ use tracing::{info, trace, warn};
 
 use crate::{
     endpoint::{Endpoint, Protocol},
-    raw, rawtcp,
-    transport::{BoxDatagram, BoxStream, DgRecv, UdpPipe},
-    unreliable,
+    rawtcp,
+    transport::{BoxDatagram, DgRecv, UdpPipe},
     utils::{UDP_BUFFER, wildcard},
 };
-
-#[non_exhaustive]
-pub enum Io {
-    Stream(BoxStream),
-    Datagram(BoxDatagram),
-}
-
-impl fmt::Debug for Io {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Stream(_) => "Io::Stream(..)",
-            Self::Datagram(_) => "Io::Datagram(..)",
-        })
-    }
-}
 
 #[derive(Debug)]
 pub struct Outbound {
@@ -38,11 +22,18 @@ pub struct Outbound {
     connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct Connected {
     pub endpoint: Endpoint,
-    pub io: Io,
+    pub io: BoxDatagram,
+}
+
+impl fmt::Debug for Connected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connected")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Outbound {
@@ -58,27 +49,10 @@ impl Outbound {
         })
     }
 
-    pub async fn dial_for(&self, datagram: bool) -> Result<Connected> {
+    pub async fn dial_for(&self) -> Result<Connected> {
         let mut errors = Vec::new();
         for endpoint in &self.endpoints {
             let attempt = async {
-                if endpoint.protocol == Protocol::Raw {
-                    return if datagram {
-                        Ok(Io::Datagram(
-                            raw::connect_datagram(&endpoint.address).await?,
-                        ))
-                    } else {
-                        Ok(Io::Stream(raw::connect_stream(&endpoint.address).await?))
-                    };
-                }
-                ensure!(
-                    datagram
-                        == matches!(
-                            endpoint.protocol,
-                            Protocol::Fcp | Protocol::Fudp | Protocol::Udp
-                        ),
-                    "outbound transport kind does not match incoming connection"
-                );
                 let addresses = lookup_host(&endpoint.address)
                     .await
                     .with_context(|| format!("resolve {}", endpoint.address))?;
@@ -86,9 +60,8 @@ impl Outbound {
                 for address in addresses.take(16) {
                     let protocol = endpoint.protocol;
                     attempts.spawn(async move {
-                        Ok::<_, anyhow::Error>(match protocol {
-                            Protocol::Fcp => Io::Datagram(rawtcp::connect(address).await?),
-                            Protocol::Fudp => Io::Datagram(unreliable::connect(address).await?),
+                        anyhow::Ok(match protocol {
+                            Protocol::Fcp => rawtcp::connect(address).await?,
                             Protocol::Udp => {
                                 let socket = Arc::new(
                                     UdpSocket::bind(wildcard(address))
@@ -117,17 +90,12 @@ impl Outbound {
                                         }
                                     }
                                 });
-                                Io::Datagram(Box::new(UdpPipe {
+                                Box::new(UdpPipe {
                                     socket,
                                     peer: address,
                                     recv,
                                     pump: Mutex::new(Some(pump)),
-                                }))
-                            }
-                            Protocol::Raw => {
-                                bail!(
-                                    "raw endpoints require an application embedding the fcp library"
-                                )
+                                })
                             }
                         })
                     });

@@ -10,21 +10,15 @@ use crate::utils::FORBIDDEN_CHARS;
 pub enum Protocol {
     #[serde(rename = "fcp")]
     Fcp,
-    #[serde(rename = "fudp")]
-    Fudp,
     #[serde(rename = "udp")]
     Udp,
-    #[serde(rename = "raw")]
-    Raw,
 }
 
 impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Fcp => "fcp",
-            Self::Fudp => "fudp",
             Self::Udp => "udp",
-            Self::Raw => "raw",
         })
     }
 }
@@ -46,20 +40,9 @@ impl FromStr for Endpoint {
         };
         let protocol = match scheme {
             "fcp" => Protocol::Fcp,
-            "fudp" => Protocol::Fudp,
             "udp" => Protocol::Udp,
-            "raw" => Protocol::Raw,
-            _ => bail!("unsupported protocol {scheme}; use fcp, fudp, udp or raw"),
+            _ => bail!("unsupported protocol {scheme}; use fcp or udp"),
         };
-        if protocol == Protocol::Raw {
-            if address.is_empty() || address.contains(FORBIDDEN_CHARS) {
-                bail!("expected a raw endpoint name");
-            }
-            return Ok(Self {
-                protocol,
-                address: address.to_owned(),
-            });
-        }
         if address.is_empty()
             || address.contains(FORBIDDEN_CHARS)
             || !address.rsplit_once(':').is_some_and(|(host, port)| {

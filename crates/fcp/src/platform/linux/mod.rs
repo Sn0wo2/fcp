@@ -1,18 +1,25 @@
 use std::{
+    ffi::c_void,
     io,
+    mem::size_of,
     net::SocketAddr,
-    sync::atomic::{AtomicBool, Ordering},
+    os::fd::AsRawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, anyhow};
+use etherparse::SlicedPacket;
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::net::{RecvFlags, recvfrom};
 #[cfg(target_os = "linux")]
 use socket2::SockFilter;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use super::Wire;
 use crate::{
-    rawtcp::{Segment, Wire, fake_tcp},
+    rawtcp::fake_tcp::{self, Segment},
     utils::{SEND_RETRY_DELAY, UDP_BUFFER},
 };
 
@@ -33,9 +40,9 @@ fn privilege_context(error: io::Error, what: &'static str) -> anyhow::Error {
     }
 }
 
-pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
-    let ipv6 = address.is_ipv6();
-    let port = address.port();
+pub(crate) fn open_wire(local: SocketAddr, _remote: SocketAddr) -> Result<Arc<dyn Wire>> {
+    let ipv6 = local.is_ipv6();
+    let port = local.port();
     let send_socket = Socket::new(
         if ipv6 { Domain::IPV6 } else { Domain::IPV4 },
         Type::RAW,
@@ -60,7 +67,7 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
     .context("invalid Ethernet protocol")?;
     let capture_socket = Socket::new(
         Domain::from(libc::AF_PACKET),
-        Type::RAW,
+        Type::DGRAM,
         Some(Protocol::from(i32::from(ethernet_protocol.to_be()))),
     )
     .map_err(|error| privilege_context(error, "packet capture socket"))?;
@@ -71,7 +78,7 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
         const JEQ_K: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
         const RET_K: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
         let (protocol_offset, source_port_offset, destination_port_offset) =
-            if ipv6 { (20, 54, 56) } else { (23, 34, 36) };
+            if ipv6 { (6, 40, 42) } else { (9, 20, 22) };
         let program = [
             SockFilter::new(LD_HALF, 0, 0, 12),
             SockFilter::new(JEQ_K, 0, 7, u32::from(ethernet_protocol)),
@@ -94,13 +101,13 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
             .context("failed to attach the FCP BPF filter")?;
     }
 
-    Ok(WireImpl {
+    Ok(Arc::new(WireImpl {
         send_socket,
         capture_socket,
         stopped: AtomicBool::new(false),
         port,
         ipv6,
-    })
+    }))
 }
 
 impl Wire for WireImpl {
@@ -148,18 +155,34 @@ impl Wire for WireImpl {
                     continue;
                 }
             }
-            let (received, _, _) =
-                match recvfrom(&self.capture_socket, &mut buffer, RecvFlags::empty()) {
-                    Ok(received) => received,
-                    Err(error) if matches!(error.raw_os_error(), libc::EAGAIN | libc::EINTR) => {
-                        continue;
-                    }
-                    Err(_) => {
-                        std::thread::sleep(SEND_RETRY_DELAY);
-                        continue;
-                    }
-                };
-            let Some(segment) = fake_tcp::parse_ethernet(&buffer[..received]) else {
+            let mut source: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            let mut source_len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            let received = unsafe {
+                libc::recvfrom(
+                    self.capture_socket.as_raw_fd(),
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    buffer.len(),
+                    0,
+                    std::ptr::from_mut(&mut source).cast::<libc::sockaddr>(),
+                    &mut source_len,
+                )
+            };
+            if received < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+                    continue;
+                }
+                std::thread::sleep(SEND_RETRY_DELAY);
+                continue;
+            }
+            let Ok(received) = usize::try_from(received) else {
+                continue;
+            };
+            let scope = u32::try_from(source.sll_ifindex).unwrap_or(0);
+            let Some(segment) = SlicedPacket::from_ip(&buffer[..received])
+                .ok()
+                .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, scope))
+            else {
                 continue;
             };
             if segment.src.port() != self.port && segment.dst.port() != self.port {

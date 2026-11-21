@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -12,7 +14,7 @@ use fcp_engine::{config::Config, router::run};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 pub const STATUS_INVALID_ARGUMENT: i32 = 1;
 pub const STATUS_INVALID_HANDLE: i32 = 2;

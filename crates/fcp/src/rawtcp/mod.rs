@@ -1,91 +1,7 @@
-#![cfg_attr(
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        all(
-            target_os = "windows",
-            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-        )
-    )),
-    allow(dead_code)
-)]
-
-mod fake_tcp;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-mod bsd;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod linux;
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-)))]
-mod unsupported;
-#[cfg(all(
-    target_os = "windows",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-))]
-mod windows;
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-)))]
-pub(crate) use self::unsupported::{Listener, connect};
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-use self::bsd::open_wire;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use self::linux::open_wire;
-#[cfg(all(
-    target_os = "windows",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-))]
-use self::windows::open_wire;
+pub(crate) mod fake_tcp;
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
@@ -99,43 +15,19 @@ use parking_lot::Mutex;
 use rand::random;
 use tokio::{
     sync::mpsc,
-    task::{JoinHandle, spawn_blocking},
+    task::spawn_blocking,
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, trace};
 
-use crate::transport::{
-    BoxDatagram, DatagramPipe, DatagramRecv, DatagramSend, DatagramShutdown, DgRecv,
-};
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
 use crate::{
-    DEFAULT_PATH_MTU,
-    utils::{mtu_of, route_mtu, wildcard},
+    platform::{Wire, open_wire},
+    transport::{BoxDatagram, DatagramPipe, DatagramRecv, DatagramSend, DatagramShutdown, DgRecv},
+    utils::wildcard,
 };
 use fake_tcp::{
-    ACK, EstablishedClient, FIN, PSH, RST, SYN, Segment, ServerSession, WINDOW, unknown_reset,
+    ACK, ACK_THRESHOLD, FIN, PSH, RST, SYN, Segment, Session, same_endpoint, unknown_reset,
 };
-
-pub(crate) trait Wire: std::fmt::Debug + Send + Sync + 'static {
-    fn send_packet(&self, packet: &[u8], dst: SocketAddr) -> io::Result<()>;
-
-    fn recv_segment(&self) -> Option<Segment>;
-
-    fn stop(&self);
-}
 
 struct WireStopGuard(Option<Arc<dyn Wire>>);
 
@@ -157,12 +49,11 @@ impl Drop for WireStopGuard {
 async fn connect_with(
     address: SocketAddr,
     local: SocketAddr,
-    mss: u16,
     wire: Arc<dyn Wire>,
 ) -> Result<BoxDatagram> {
     let isn = random();
     let (segments_tx, mut segments_rx) = mpsc::channel(64);
-    let capture = spawn_blocking({
+    let _capture = spawn_blocking({
         let wire = wire.clone();
         move || {
             while let Some(segment) = wire.recv_segment() {
@@ -173,7 +64,7 @@ async fn connect_with(
         }
     });
     let mut wire_guard = WireStopGuard(Some(wire.clone()));
-    let syn = fake_tcp::build_packet(local, address, isn, 0, SYN, WINDOW, mss, &[])
+    let syn = fake_tcp::build_packet(local, address, isn, 0, SYN, &[])
         .context("failed to build FCP SYN")?;
 
     wire.send_packet(&syn, address)
@@ -190,9 +81,6 @@ async fn connect_with(
         let Some(received) = received else {
             attempts += 1;
             if attempts > 3 {
-                wire_guard.stop();
-                drop(segments_rx);
-                drop(capture.await);
                 bail!("FCP handshake failed: no SYN-ACK after 3 attempts");
             }
             wire.send_packet(&syn, address)
@@ -200,41 +88,29 @@ async fn connect_with(
             continue;
         };
         let Some(segment) = received else {
-            wire_guard.stop();
-            drop(segments_rx);
-            drop(capture.await);
             bail!("FCP handshake aborted: capture stopped");
         };
-        if segment.src != address || segment.dst != local {
+        if !same_endpoint(segment.src, address) || !same_endpoint(segment.dst, local) {
             trace!(src = %segment.src, dst = %segment.dst, "FCP handshake dropped foreign segment");
             continue;
         }
         if segment.flags & RST != 0 {
-            wire_guard.stop();
-            drop(segments_rx);
-            drop(capture.await);
             bail!("FCP handshake refused by peer");
         }
         if segment.flags & (SYN | ACK) == (SYN | ACK) && segment.ack_num == isn.wrapping_add(1) {
-            break EstablishedClient {
+            break Session {
+                snd_isn: isn,
                 snd_nxt: isn.wrapping_add(1),
                 rcv_nxt: segment.seq.wrapping_add(1),
-                mss,
+                unacked: 0,
+                last_rx: Instant::now(),
             };
         }
     };
 
-    let ack = fake_tcp::build_packet(
-        local,
-        address,
-        established.snd_nxt,
-        established.rcv_nxt,
-        ACK,
-        WINDOW,
-        established.mss,
-        &[],
-    )
-    .context("failed to build FCP handshake ACK")?;
+    let (seq, ack_num) = established.controls();
+    let ack = fake_tcp::build_packet(local, address, seq, ack_num, ACK, &[])
+        .context("failed to build FCP handshake ACK")?;
     wire.send_packet(&ack, address)
         .context("FCP handshake send failed")?;
 
@@ -246,7 +122,7 @@ async fn connect_with(
         let wire = wire.clone();
         async move {
             while let Some(segment) = segments_rx.recv().await {
-                if segment.src != address || segment.dst != local {
+                if !same_endpoint(segment.src, address) || !same_endpoint(segment.dst, local) {
                     trace!(src = %segment.src, dst = %segment.dst, "FCP pump dropped foreign segment");
                     continue;
                 }
@@ -260,21 +136,7 @@ async fn connect_with(
                 {
                     continue;
                 }
-                let (snd_nxt, ack_num, mss) = {
-                    let mut flow = flow.lock();
-                    let ack_num = flow.observe(segment.seq, segment.payload.len());
-                    (flow.snd_nxt, ack_num, flow.mss)
-                };
-                recv.push(segment.payload);
-                send_control(
-                    &wire,
-                    local,
-                    address,
-                    (snd_nxt, ack_num),
-                    ACK,
-                    mss,
-                    "FCP pump ack",
-                );
+                relay_data(&flow, &recv, &wire, local, address, segment, "FCP flow ack");
             }
             recv.close();
             wire.stop();
@@ -293,54 +155,41 @@ async fn connect_with(
                 if recv.is_closed() {
                     break;
                 }
-                let (snd_nxt, ack_num, mss) = {
-                    let flow = flow.lock();
-                    (flow.snd_nxt, flow.rcv_nxt, flow.mss)
-                };
-                send_control(
-                    &wire,
-                    local,
-                    address,
-                    (snd_nxt, ack_num),
-                    ACK,
-                    mss,
-                    "FCP keepalive",
-                );
+                let mut flow = flow.lock();
+                send_control(&wire, local, address, flow.controls(), ACK, "FCP keepalive");
+                flow.reset_unacked();
             }
         }
     });
     wire_guard.0 = None;
-    Ok(Box::new(FakeTcpPipe {
+    Ok(Box::new(Pipe {
         wire,
         flow,
         recv,
-        local,
-        remote: address,
+        source: local,
+        peer: address,
+        owned_wire: true,
     }))
 }
 
-struct FakeTcpPipe {
+struct Pipe {
     wire: Arc<dyn Wire>,
-    flow: Arc<Mutex<EstablishedClient>>,
+    flow: Arc<Mutex<Session>>,
     recv: DgRecv,
-    local: SocketAddr,
-    remote: SocketAddr,
+    source: SocketAddr,
+    peer: SocketAddr,
+    owned_wire: bool,
 }
 
-impl DatagramPipe for FakeTcpPipe {
+impl DatagramPipe for Pipe {
     fn send(&mut self, data: Vec<u8>) -> DatagramSend<'_> {
         let wire = self.wire.clone();
         let flow = self.flow.clone();
-        let (local, remote) = (self.local, self.remote);
+        let (source, peer) = (self.source, self.peer);
         Box::pin(async move {
-            let (seq, ack_num, mss) = {
-                let mut flow = flow.lock();
-                let seq = flow.send_data(data.len());
-                (seq, flow.rcv_nxt, flow.mss)
-            };
-            let packet =
-                fake_tcp::build_packet(local, remote, seq, ack_num, PSH | ACK, WINDOW, mss, &data)?;
-            wire.send_packet(&packet, remote)?;
+            let (seq, ack_num) = flow.lock().send_data(data.len());
+            let packet = fake_tcp::build_packet(source, peer, seq, ack_num, PSH | ACK, &data)?;
+            wire.send_packet(&packet, peer)?;
             Ok(())
         })
     }
@@ -351,41 +200,33 @@ impl DatagramPipe for FakeTcpPipe {
     }
 
     fn shutdown(&mut self) -> DatagramShutdown<'_> {
-        let (snd_nxt, ack_num, mss) = {
-            let flow = self.flow.lock();
-            (flow.snd_nxt, flow.rcv_nxt, flow.mss)
-        };
         send_control(
             &self.wire,
-            self.local,
-            self.remote,
-            (snd_nxt, ack_num),
+            self.source,
+            self.peer,
+            self.flow.lock().controls(),
             RST | ACK,
-            mss,
             "FCP reset",
         );
         self.recv.fin();
-        self.wire.stop();
+        if self.owned_wire {
+            self.wire.stop();
+        }
         Box::pin(async { Ok(()) })
     }
 }
 
-impl Drop for FakeTcpPipe {
+impl Drop for Pipe {
     fn drop(&mut self) {
         self.recv.close();
-        self.wire.stop();
+        if self.owned_wire {
+            self.wire.stop();
+        }
     }
 }
 
-const REAP_INTERVAL: Duration = Duration::from_secs(10);
-
 struct SessionEntry {
-    flow: Arc<Mutex<ServerSession>>,
-    recv: DgRecv,
-}
-
-struct PendingSession {
-    flow: Arc<Mutex<ServerSession>>,
+    flow: Arc<Mutex<Session>>,
     recv: DgRecv,
     created: Instant,
 }
@@ -393,62 +234,32 @@ struct PendingSession {
 #[derive(Default)]
 struct ListenerState {
     sessions: HashMap<(SocketAddr, SocketAddr), SessionEntry>,
-    pending: HashMap<(SocketAddr, SocketAddr), PendingSession>,
+    pending: HashMap<(SocketAddr, SocketAddr), SessionEntry>,
     local_ips: HashSet<IpAddr>,
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
 #[derive(Debug)]
 pub(crate) struct Listener {
     accept_rx: mpsc::Receiver<BoxDatagram>,
-    _dispatcher: JoinHandle<()>,
-    _reaper: JoinHandle<()>,
     wire: Arc<dyn Wire>,
     stopped: Arc<AtomicBool>,
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
 impl Listener {
     #[allow(clippy::single_call_fn, clippy::too_many_lines)]
     pub(crate) fn bind(address: SocketAddr, max_connections: usize) -> Result<Self> {
-        let wire: Arc<dyn Wire> = Arc::new(open_wire(address)?);
+        let wire = open_wire(address, address)?;
         let listen_port = address.port();
         let (accept_tx, accept_rx) = mpsc::channel::<BoxDatagram>(max_connections);
         let state = Arc::new(Mutex::new(ListenerState::default()));
         let stopped = Arc::new(AtomicBool::new(false));
-        let reaper = spawn_blocking({
+        spawn_blocking({
             let wire = wire.clone();
             let state = Arc::clone(&state);
             let stopped = Arc::clone(&stopped);
             move || {
                 while !stopped.load(Ordering::Relaxed) {
-                    std::thread::sleep(REAP_INTERVAL);
+                    std::thread::sleep(Duration::from_secs(10));
                     if stopped.load(Ordering::Relaxed) {
                         break;
                     }
@@ -456,17 +267,12 @@ impl Listener {
                     state.sessions.retain(|&(peer, local), entry| {
                         let idle = entry.flow.lock().is_idle() || entry.recv.is_closed();
                         if idle {
-                            let (snd_nxt, rcv_nxt, mss) = {
-                                let flow = entry.flow.lock();
-                                (flow.snd_nxt, flow.rcv_nxt, flow.mss)
-                            };
                             send_control(
                                 &wire,
                                 SocketAddr::new(local.ip(), listen_port),
                                 peer,
-                                (snd_nxt, rcv_nxt),
+                                entry.flow.lock().controls(),
                                 RST | ACK,
-                                mss,
                                 "FCP listener reset",
                             );
                             entry.recv.close();
@@ -474,32 +280,28 @@ impl Listener {
                         !idle
                     });
                     state.pending.retain(|&(peer, local), pending| {
-                        if pending.created.elapsed() < REAP_INTERVAL {
-                            return true;
+                        let stale = pending.created.elapsed() >= Duration::from_secs(10);
+                        if stale {
+                            send_control(
+                                &wire,
+                                SocketAddr::new(local.ip(), listen_port),
+                                peer,
+                                pending.flow.lock().controls(),
+                                RST | ACK,
+                                "FCP listener reset",
+                            );
                         }
-                        let (snd_nxt, rcv_nxt, mss) = {
-                            let flow = pending.flow.lock();
-                            (flow.snd_nxt, flow.rcv_nxt, flow.mss)
-                        };
-                        send_control(
-                            &wire,
-                            SocketAddr::new(local.ip(), listen_port),
-                            peer,
-                            (snd_nxt, rcv_nxt),
-                            RST | ACK,
-                            mss,
-                            "FCP listener reset",
-                        );
-                        false
+                        !stale
                     });
                 }
             }
         });
-        let dispatcher = spawn_blocking({
+        spawn_blocking({
             let wire = wire.clone();
             move || {
                 while let Some(segment) = wire.recv_segment() {
-                    let reply_src = segment.dst.ip();
+                    let mut reply_src = segment.dst;
+                    reply_src.set_port(listen_port);
                     let session = {
                         let mut state = state.lock();
                         if segment.src.port() == listen_port
@@ -514,7 +316,7 @@ impl Listener {
                             continue;
                         }
                         if state.local_ips.len() < 32 {
-                            state.local_ips.insert(reply_src);
+                            state.local_ips.insert(reply_src.ip());
                         }
                         let key = (segment.src, segment.dst);
                         if state
@@ -524,36 +326,31 @@ impl Listener {
                         {
                             state.sessions.remove(&key);
                         }
-                        state.sessions.get_mut(&key).map(|entry| {
-                            (
-                                entry.flow.clone(),
-                                entry.recv.clone(),
-                                SocketAddr::new(reply_src, listen_port),
-                            )
-                        })
+                        state
+                            .sessions
+                            .get_mut(&key)
+                            .map(|entry| (entry.flow.clone(), entry.recv.clone(), reply_src))
                     };
                     let Some((flow, recv, source)) = session else {
                         let key = (segment.src, segment.dst);
-                        let source = SocketAddr::new(reply_src, listen_port);
+                        let source = reply_src;
                         if segment.flags & SYN != 0 {
-                            let known = state.lock().pending.get(&key).map(|pending| {
-                                let flow = pending.flow.lock();
-                                (flow.snd_isn, flow.rcv_nxt, flow.mss)
-                            });
-                            if let Some((snd_isn, rcv_nxt, mss)) = known {
+                            if let Some(controls) = state
+                                .lock()
+                                .pending
+                                .get(&key)
+                                .map(|pending| pending.flow.lock().handshake())
+                            {
                                 send_control(
                                     &wire,
                                     source,
                                     segment.src,
-                                    (snd_isn, rcv_nxt),
+                                    controls,
                                     SYN | ACK,
-                                    mss,
                                     "FCP listener syn-ack",
                                 );
                                 continue;
                             }
-                            let mss =
-                                fake_tcp::mss_for(route_mtu(segment.src), segment.src.is_ipv6());
                             if accept_tx.capacity() == 0
                                 || state.lock().pending.len() >= max_connections
                             {
@@ -564,28 +361,23 @@ impl Listener {
                                     segment.src,
                                     (0, segment.seq.wrapping_add(1)),
                                     RST | ACK,
-                                    mss,
                                     "FCP listener reset",
                                 );
                                 continue;
                             }
-                            let flow = Arc::new(Mutex::new(ServerSession::new(segment.seq, mss)));
+                            let flow = Arc::new(Mutex::new(Session::new(segment.seq)));
                             let recv = DgRecv::new();
-                            {
-                                let flow = flow.lock();
-                                send_control(
-                                    &wire,
-                                    source,
-                                    segment.src,
-                                    (flow.snd_isn, flow.rcv_nxt),
-                                    SYN | ACK,
-                                    mss,
-                                    "FCP listener syn-ack",
-                                );
-                            }
+                            send_control(
+                                &wire,
+                                source,
+                                segment.src,
+                                flow.lock().handshake(),
+                                SYN | ACK,
+                                "FCP listener syn-ack",
+                            );
                             state.lock().pending.insert(
                                 key,
-                                PendingSession {
+                                SessionEntry {
                                     flow,
                                     recv,
                                     created: Instant::now(),
@@ -597,56 +389,64 @@ impl Listener {
                             state.lock().pending.remove(&key);
                             continue;
                         }
-                        if segment.flags & ACK != 0
-                            && let Some(pending) = state.lock().pending.remove(&key)
-                        {
-                            let (snd_nxt, ack_num, mss) = {
-                                let mut flow = pending.flow.lock();
-                                let ack_num = flow.observe(segment.seq, segment.payload.len());
-                                (flow.snd_nxt, ack_num, flow.mss)
+                        if segment.flags & ACK != 0 {
+                            let pending = {
+                                let mut state = state.lock();
+                                let validated = state.pending.get(&key).is_some_and(|pending| {
+                                    pending.flow.lock().snd_nxt == segment.ack_num
+                                });
+                                if validated {
+                                    state.pending.remove(&key)
+                                } else {
+                                    None
+                                }
                             };
-                            if !segment.payload.is_empty() {
-                                pending.recv.push(segment.payload);
-                                send_control(
-                                    &wire,
+                            if let Some(pending) = pending {
+                                pending
+                                    .flow
+                                    .lock()
+                                    .observe(segment.seq, segment.payload.len());
+                                if !segment.payload.is_empty() {
+                                    pending.recv.push(segment.payload);
+                                }
+                                let pipe = Pipe {
+                                    wire: wire.clone(),
+                                    peer: segment.src,
                                     source,
-                                    segment.src,
-                                    (snd_nxt, ack_num),
-                                    ACK,
-                                    mss,
-                                    "FCP listener ack",
-                                );
+                                    flow: Arc::clone(&pending.flow),
+                                    recv: pending.recv.clone(),
+                                    owned_wire: false,
+                                };
+                                if accept_tx.try_send(Box::new(pipe)).is_err() {
+                                    trace!("FCP listener accept queue full");
+                                    send_control(
+                                        &wire,
+                                        source,
+                                        segment.src,
+                                        (0, segment.seq.wrapping_add(1)),
+                                        RST | ACK,
+                                        "FCP listener reset",
+                                    );
+                                    continue;
+                                }
+                                state.lock().sessions.insert(key, pending);
+                                continue;
                             }
-                            let pipe = ServerPipe {
-                                wire: wire.clone(),
-                                peer: segment.src,
-                                source,
-                                flow: pending.flow,
-                                recv: pending.recv,
-                            };
-                            if accept_tx.try_send(Box::new(pipe)).is_err() {
-                                trace!("FCP listener accept queue full");
-                                send_control(
-                                    &wire,
-                                    source,
-                                    segment.src,
-                                    (0, segment.seq.wrapping_add(1)),
-                                    RST | ACK,
-                                    mss,
-                                    "FCP listener reset",
+                            if state.lock().pending.contains_key(&key) {
+                                trace!(
+                                    src = %segment.src,
+                                    "FCP listener dropped ACK with stale acknowledgment"
                                 );
+                                continue;
                             }
-                            continue;
                         }
                         if let Some((seq, ack_num, flags)) = unknown_reset(&segment) {
-                            let mss = fake_tcp::mss_for(DEFAULT_PATH_MTU, segment.src.is_ipv6());
                             send_control(
                                 &wire,
                                 source,
                                 segment.src,
                                 (seq, ack_num),
                                 flags,
-                                mss,
                                 "FCP listener reset",
                             );
                         } else {
@@ -661,35 +461,24 @@ impl Listener {
                         continue;
                     }
                     if segment.flags & SYN != 0 {
-                        let (snd_isn, rcv_nxt, mss) = {
-                            let flow = flow.lock();
-                            (flow.snd_isn, flow.rcv_nxt, flow.mss)
-                        };
                         send_control(
                             &wire,
                             source,
                             segment.src,
-                            (snd_isn, rcv_nxt),
+                            flow.lock().handshake(),
                             SYN | ACK,
-                            mss,
                             "FCP listener syn-ack",
                         );
                         continue;
                     }
                     if segment.flags & PSH != 0 || !segment.payload.is_empty() {
-                        let (snd_nxt, ack_num, mss) = {
-                            let mut flow = flow.lock();
-                            let ack_num = flow.observe(segment.seq, segment.payload.len());
-                            (flow.snd_nxt, ack_num, flow.mss)
-                        };
-                        recv.push(segment.payload);
-                        send_control(
+                        relay_data(
+                            &flow,
+                            &recv,
                             &wire,
                             source,
                             segment.src,
-                            (snd_nxt, ack_num),
-                            ACK,
-                            mss,
+                            segment,
                             "FCP listener ack",
                         );
                     }
@@ -707,8 +496,6 @@ impl Listener {
         });
         Ok(Self {
             accept_rx,
-            _dispatcher: dispatcher,
-            _reaper: reaper,
             wire,
             stopped,
         })
@@ -718,6 +505,7 @@ impl Listener {
         self.accept_rx.recv().await.context("FCP listener stopped")
     }
 }
+
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
@@ -731,10 +519,9 @@ fn send_control(
     peer: SocketAddr,
     (seq, ack_num): (u32, u32),
     flags: u8,
-    mss: u16,
     label: &str,
 ) {
-    match fake_tcp::build_packet(source, peer, seq, ack_num, flags, WINDOW, mss, &[]) {
+    match fake_tcp::build_packet(source, peer, seq, ack_num, flags, &[]) {
         Ok(packet) => {
             if let Err(error) = wire.send_packet(&packet, peer) {
                 trace!(%error, "{label} send failed");
@@ -744,76 +531,25 @@ fn send_control(
     }
 }
 
-struct ServerPipe {
-    wire: Arc<dyn Wire>,
-    peer: SocketAddr,
+fn relay_data(
+    flow: &Arc<Mutex<Session>>,
+    recv: &DgRecv,
+    wire: &Arc<dyn Wire>,
     source: SocketAddr,
-    flow: Arc<Mutex<ServerSession>>,
-    recv: DgRecv,
-}
-
-impl DatagramPipe for ServerPipe {
-    fn send(&mut self, data: Vec<u8>) -> DatagramSend<'_> {
-        let wire = self.wire.clone();
-        let flow = self.flow.clone();
-        let (source, peer) = (self.source, self.peer);
-        Box::pin(async move {
-            let (seq, ack_num, mss) = {
-                let mut flow = flow.lock();
-                let seq = flow.send_data(data.len());
-                (seq, flow.rcv_nxt, flow.mss)
-            };
-            let packet =
-                fake_tcp::build_packet(source, peer, seq, ack_num, PSH | ACK, WINDOW, mss, &data)?;
-            wire.send_packet(&packet, peer)?;
-            Ok(())
-        })
+    peer: SocketAddr,
+    segment: Segment,
+    label: &str,
+) {
+    let (snd_nxt, ack_num, unacked) = flow.lock().observe(segment.seq, segment.payload.len());
+    if !segment.payload.is_empty() {
+        recv.push(segment.payload);
     }
-
-    fn recv(&mut self) -> DatagramRecv<'_> {
-        let recv = self.recv.clone();
-        Box::pin(async move { Ok(recv.recv().await) })
-    }
-
-    fn shutdown(&mut self) -> DatagramShutdown<'_> {
-        let (snd_nxt, ack_num, mss) = {
-            let flow = self.flow.lock();
-            (flow.snd_nxt, flow.rcv_nxt, flow.mss)
-        };
-        send_control(
-            &self.wire,
-            self.source,
-            self.peer,
-            (snd_nxt, ack_num),
-            RST | ACK,
-            mss,
-            "FCP reset",
-        );
-        self.recv.fin();
-        Box::pin(async { Ok(()) })
+    if unacked >= ACK_THRESHOLD {
+        send_control(wire, source, peer, (snd_nxt, ack_num), ACK, label);
+        flow.lock().reset_unacked();
     }
 }
 
-impl Drop for ServerPipe {
-    fn drop(&mut self) {
-        self.recv.close();
-    }
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
 #[allow(clippy::single_call_fn)]
 pub(crate) async fn connect(address: SocketAddr) -> Result<BoxDatagram> {
     let socket = std::net::UdpSocket::bind(wildcard(address))
@@ -824,22 +560,6 @@ pub(crate) async fn connect(address: SocketAddr) -> Result<BoxDatagram> {
     let local = socket
         .local_addr()
         .context("failed to probe the FCP source endpoint")?;
-    let mss = fake_tcp::mss_for(mtu_of(&socket).unwrap_or(DEFAULT_PATH_MTU), local.is_ipv6());
-    #[cfg(all(
-        target_os = "windows",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    let wire: Arc<dyn Wire> = Arc::new(spawn_blocking(move || open_wire(local)).await??);
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    let wire: Arc<dyn Wire> = Arc::new(open_wire(SocketAddr::new(local.ip(), address.port()))?);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let wire: Arc<dyn Wire> = Arc::new(open_wire(local)?);
-    connect_with(address, local, mss, wire).await
+    let wire = spawn_blocking(move || open_wire(local, address)).await??;
+    connect_with(address, local, wire).await
 }

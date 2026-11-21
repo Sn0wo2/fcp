@@ -1,14 +1,7 @@
-# Local demo: a UDP echo service behind the legacy FUDP-over-UDP tunnel.
+# Local demo: a UDP echo service behind the fcp-cli UDP relay.
 # Start with `docker compose up --build`, then send a UDP datagram to
 # 127.0.0.1:8080 to receive the echoed payload.
 name: fcp
-
-x-fcp-cli: &fcp-cli
-  build:
-    context: .
-    dockerfile: docker/Dockerfile
-  image: fcp-cli:local
-  restart: unless-stopped
 
 services:
   backend:
@@ -26,13 +19,12 @@ services:
             sock.sendto(data, peer)
     expose: ["9001/udp"]
 
-  server:
-    <<: *fcp-cli
-    command: ["--inbound", "fudp://0.0.0.0:9000", "--outbound", "udp://backend:9001"]
-    depends_on: [backend]
-
   client:
-    <<: *fcp-cli
-    command: ["--inbound", "udp://0.0.0.0:8080", "--outbound", "fudp://server:9000"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: fcp-cli:local
+    restart: unless-stopped
+    command: ["--inbound", "udp://0.0.0.0:8080", "--outbound", "udp://backend:9001"]
     ports: ["127.0.0.1:8080:8080/udp"]
-    depends_on: [server]
+    depends_on: [backend]

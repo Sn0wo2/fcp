@@ -9,16 +9,8 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::UdpSocket,
-    task::JoinHandle,
-};
+use tokio::{net::UdpSocket, task::JoinHandle};
 use tracing::trace;
-
-pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
-pub type BoxStream = Box<dyn Stream>;
 
 pub type DatagramSend<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 pub type DatagramRecv<'a> = Pin<Box<dyn Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'a>>;
@@ -31,7 +23,7 @@ pub trait DatagramPipe: Send + Unpin {
 }
 pub type BoxDatagram = Box<dyn DatagramPipe>;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DgRecvState {
     queue: VecDeque<Vec<u8>>,
     bytes: usize,
@@ -45,13 +37,7 @@ pub(crate) struct DgRecv(Arc<Mutex<DgRecvState>>);
 
 impl DgRecv {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(DgRecvState {
-            queue: VecDeque::new(),
-            bytes: 0,
-            fin_seen: false,
-            closed: false,
-            waker: None,
-        })))
+        Self(Arc::new(Mutex::new(DgRecvState::default())))
     }
 
     fn wake(&self) {
@@ -122,10 +108,11 @@ impl DatagramPipe for UdpPipe {
         let socket = self.socket.clone();
         let peer = self.peer;
         Box::pin(async move {
-            if data.len() > 65507 {
+            let max_payload = if peer.is_ipv4() { 65507 } else { 65527 };
+            if data.len() > max_payload {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "udp datagram exceeds 65507 bytes",
+                    format!("udp datagram exceeds {max_payload} bytes"),
                 ));
             }
             socket.send_to(&data, peer).await?;

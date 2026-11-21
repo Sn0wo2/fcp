@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use fcp::endpoint::Protocol;
 use fcp_engine::config::{Config, InboundConfig, OutboundConfig, RouteConfig, RouteRule};
 use fcp_engine::router::run;
 use tokio_util::sync::CancellationToken;
@@ -11,8 +12,8 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Inbound/outbound FCP fake-TCP, FUDP-over-UDP and UDP datagram transports with ordered fallback; raw handoff is available to embedding applications",
-    after_help = "FCP sends raw TCP/IP packets. Linux and rooted Android need root/CAP_NET_RAW and firewall rules to suppress kernel RSTs; macOS/BSD need raw-packet privileges, libpcap and PF rules; jailbroken iOS needs a root daemon, libpcap/BPF and PF rules; Windows x86/x64 need Administrator and matching WinDivert files, while ARM64 needs ARM64-built WinDivert.dll and WinDivert64.sys. To fall back to legacy UDP framing when FCP is unavailable, add both endpoints to one outbound tag in priority order."
+    about = "Inbound/outbound FCP fake-TCP and UDP datagram transports with ordered fallback",
+    after_help = "FCP sends raw TCP/IP packets. Linux and rooted Android need root/CAP_NET_RAW and firewall rules to suppress kernel RSTs; macOS/BSD need raw-packet privileges, libpcap and PF rules; jailbroken iOS needs a root daemon, libpcap/BPF and PF rules; Windows x86/x64 need Administrator and matching WinDivert files, while ARM64 needs ARM64-built WinDivert.dll and WinDivert64.sys. To fall back to plain UDP when FCP is unavailable, add both endpoints to one outbound tag in priority order."
 )]
 struct Cli {
     #[arg(
@@ -24,7 +25,7 @@ struct Cli {
     #[arg(
         long,
         required = true,
-        help = "Outbound endpoint, optionally TAG=ENDPOINT; repeat each tag in fallback order (e.g. out=fcp://host:443 then out=fudp://host:443); FUDP datagrams are limited by the discovered path MTU (1449 bytes on a default 1500-MTU IPv4 path, 1429 on IPv6)"
+        help = "Outbound endpoint, optionally TAG=ENDPOINT; repeat each tag in fallback order (e.g. out=fcp://host:443 then out=udp://host:443)"
     )]
     outbound: Vec<String>,
     #[arg(long, value_name = "INBOUND=OUTBOUND")]
@@ -103,14 +104,6 @@ async fn main() -> Result<()> {
     ensure!(
         timeouts.is_empty(),
         "outbound timeout references an unknown tag"
-    );
-    ensure!(
-        inbounds
-            .iter()
-            .map(|inbound| &inbound.listen)
-            .chain(outbounds.iter().flat_map(|outbound| &outbound.endpoints))
-            .all(|endpoint| endpoint.protocol != Protocol::Raw),
-        "raw endpoints require an application embedding the fcp library"
     );
     let config = Config {
         inbounds,

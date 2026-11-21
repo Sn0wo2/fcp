@@ -1,10 +1,14 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ffi::CString,
     io,
     mem::size_of,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -13,17 +17,18 @@ use etherparse::{Ipv6Header, NetSlice, SlicedPacket};
 use parking_lot::Mutex;
 use pcap::{Active, Capture, Device, Direction, Linktype};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use tracing::trace;
+use tracing::{trace, warn};
 
+use super::Wire;
 use crate::{
-    rawtcp::{Segment, Wire, fake_tcp},
+    rawtcp::fake_tcp::{self, Segment},
     utils::SEND_RETRY_DELAY,
 };
 
-type CaptureSocket = (Capture<Active>, Linktype);
+type CaptureSocket = (Capture<Active>, Linktype, u32);
 
 pub(crate) struct WireImpl {
-    send_sockets: Mutex<HashMap<IpAddr, Socket>>,
+    send_sockets: Mutex<HashMap<(IpAddr, u32), Socket>>,
     capture_sockets: Mutex<Vec<CaptureSocket>>,
     next_capture: AtomicUsize,
     stopped: AtomicBool,
@@ -40,19 +45,23 @@ impl std::fmt::Debug for WireImpl {
     }
 }
 
-pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
+pub(crate) fn open_wire(local: SocketAddr, remote: SocketAddr) -> Result<Arc<dyn Wire>> {
+    let address = SocketAddr::new(local.ip(), remote.port());
     let mut captures = Vec::new();
     let mut errors = Vec::new();
     for device in Device::list().context("failed to enumerate capture interfaces")? {
         if !device.flags.is_up()
-            || !device.addresses.iter().any(|interface| {
-                interface.addr.is_ipv4() == address.is_ipv4()
-                    && (address.ip().is_unspecified() || interface.addr == address.ip())
-            })
+            || (!device.flags.is_loopback()
+                && !device.addresses.iter().any(|interface| {
+                    interface.addr.is_ipv4() == address.is_ipv4()
+                        && (address.ip().is_unspecified() || interface.addr == address.ip())
+                }))
         {
             continue;
         }
         let name = device.name.clone();
+        let scope = CString::new(name.as_str())
+            .map_or(0, |scope| unsafe { libc::if_nametoindex(scope.as_ptr()) });
         let opened = (|| -> Result<CaptureSocket> {
             let mut capture = Capture::from_device(device)
                 .with_context(|| format!("failed to create FCP capture for {name}"))?
@@ -88,7 +97,7 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
                 .filter(&format!("tcp port {}", address.port()), true)
                 .with_context(|| format!("failed to set FCP capture filter on {name}"))?;
             drop(capture.direction(Direction::In));
-            Ok((capture.setnonblock()?, linktype))
+            Ok((capture.setnonblock()?, linktype, scope))
         })();
         match opened {
             Ok(capture) => captures.push(capture),
@@ -104,13 +113,22 @@ pub(crate) fn open_wire(address: SocketAddr) -> Result<WireImpl> {
         }
         bail!("no capture interface matches the FCP local address {address}");
     }
-    Ok(WireImpl {
+    for error in &errors {
+        warn!("FCP capture unavailable, continuing with partial coverage: {error}");
+    }
+    Ok(Arc::new(WireImpl {
         send_sockets: Mutex::new(HashMap::new()),
         capture_sockets: Mutex::new(captures),
         next_capture: AtomicUsize::new(0),
         stopped: AtomicBool::new(false),
         port: address.port(),
-    })
+    }))
+}
+
+fn parse_ip(packet: &[u8], scope_id: u32) -> Option<Segment> {
+    SlicedPacket::from_ip(packet)
+        .ok()
+        .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, scope_id))
 }
 
 impl Wire for WireImpl {
@@ -152,7 +170,11 @@ impl Wire for WireImpl {
         } else {
             Cow::Borrowed(packet)
         };
-        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            all(target_os = "netbsd", target_endian = "little")
+        )))]
         let packet = Cow::Borrowed(packet);
         let packet = packet.as_ref();
         let bytes = if source.is_ipv6() {
@@ -162,19 +184,22 @@ impl Wire for WireImpl {
         } else {
             packet
         };
+        let scope = match dst {
+            SocketAddr::V6(address) => address.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        let mut bind = SocketAddr::new(source, 0);
+        if let SocketAddr::V6(address) = &mut bind {
+            address.set_scope_id(scope);
+        }
         let sent = {
             let mut sockets = self.send_sockets.lock();
-            let socket = match sockets.entry(source) {
+            let socket = match sockets.entry((source, scope)) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let opened = if source.is_ipv6() {
-                        Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::TCP)).and_then(
-                            |socket| {
-                                socket
-                                    .bind(&SockAddr::from(SocketAddr::new(source, 0)))
-                                    .map(|_| socket)
-                            },
-                        )
+                        Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::TCP))
+                            .and_then(|socket| socket.bind(&SockAddr::from(bind)).map(|_| socket))
                     } else {
                         Socket::new(
                             Domain::IPV4,
@@ -219,43 +244,42 @@ impl Wire for WireImpl {
             if self.stopped.load(Ordering::Relaxed) {
                 return None;
             }
-            let segment = {
-                let mut captures = self.capture_sockets.lock();
-                let count = captures.len();
-                let start = self.next_capture.load(Ordering::Relaxed) % count;
-                (0..count).find_map(|offset| {
-                    let index = (start + offset) % count;
-                    let Some((capture, linktype)) = captures.get_mut(index) else {
-                        return None;
-                    };
-                    let segment = match capture.next_packet() {
-                        Ok(packet) => match *linktype {
-                            Linktype::ETHERNET => fake_tcp::parse_ethernet(packet.data),
-                            Linktype::RAW | Linktype::IPV4 | Linktype::IPV6 => {
-                                fake_tcp::parse_ip(packet.data)
-                            }
-                            Linktype::NULL | Linktype::LOOP => packet
-                                .data
-                                .get(size_of::<u32>()..)
-                                .and_then(fake_tcp::parse_ip),
-                            _ => None,
+            let mut captures = self.capture_sockets.lock();
+            let count = captures.len();
+            let start = self.next_capture.load(Ordering::Relaxed) % count;
+            let segment = (0..count).find_map(|offset| {
+                let index = (start + offset) % count;
+                let (capture, linktype, scope) = captures.get_mut(index)?;
+                let segment = match capture.next_packet() {
+                    Ok(packet) => match *linktype {
+                        Linktype::ETHERNET => SlicedPacket::from_ethernet(packet.data)
+                            .ok()
+                            .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, *scope)),
+                        Linktype::RAW | Linktype::IPV4 | Linktype::IPV6 => {
+                            parse_ip(packet.data, *scope)
                         }
-                        .filter(|segment| {
-                            segment.src.port() == self.port || segment.dst.port() == self.port
-                        }),
-                        Err(pcap::Error::NoMorePackets) => None,
-                        Err(error) => {
-                            trace!(%error, "FCP capture read failed");
-                            None
-                        }
-                    };
-                    if segment.is_some() {
-                        self.next_capture
-                            .store((index + 1) % count, Ordering::Relaxed);
+                        Linktype::NULL | Linktype::LOOP => packet
+                            .data
+                            .get(size_of::<u32>()..)
+                            .and_then(|data| parse_ip(data, *scope)),
+                        _ => None,
                     }
-                    segment
-                })
-            };
+                    .filter(|segment| {
+                        segment.src.port() == self.port || segment.dst.port() == self.port
+                    }),
+                    Err(pcap::Error::NoMorePackets) => None,
+                    Err(error) => {
+                        trace!(%error, "FCP capture read failed");
+                        None
+                    }
+                };
+                if segment.is_some() {
+                    self.next_capture
+                        .store((index + 1) % count, Ordering::Relaxed);
+                }
+                segment
+            });
+            drop(captures);
             if segment.is_some() {
                 return segment;
             }

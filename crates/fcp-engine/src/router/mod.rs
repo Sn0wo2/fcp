@@ -1,16 +1,12 @@
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use tokio::{io::copy_bidirectional, sync::Semaphore, task::JoinSet, time::sleep};
+use anyhow::{Context, Result, anyhow, ensure};
+use tokio::{sync::Semaphore, task::JoinSet, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use fcp::{
-    endpoint::Protocol,
-    inbound::Inbound,
-    outbound::{Io, Outbound},
-};
+use fcp::{inbound::Inbound, outbound::Outbound};
 
 enum DatagramExit {
     Finished,
@@ -99,6 +95,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<()> {
                         };
                         let Ok(permit) = slots.clone().try_acquire_owned() else {
                             warn!(%tag, "connection limit reached");
+                            let mut incoming = incoming;
+                            incoming.shutdown().await.ok();
                             continue;
                         };
                         let outbound = outbound.clone();
@@ -106,22 +104,14 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<()> {
                         let stopping = stopping.clone();
                         sessions.spawn(async move {
                             let _permit = permit;
-                            let result = async {
-                                let connected = outbound
-                                    .dial_for(matches!(&incoming, Io::Datagram(_)))
-                                    .await?;
-                                match (incoming, connected.io) {
-                                    (Io::Stream(mut incoming), Io::Stream(mut outgoing)) => {
-                                        let (sent, received) =
-                                            copy_bidirectional(&mut incoming, &mut outgoing).await?;
-                                        info!(inbound = %tag, outbound = %connected.endpoint, sent, received, "forwarding finished");
-                                    }
-                                    (Io::Datagram(mut incoming), Io::Datagram(mut outgoing)) => {
-                                        let mut endpoint = connected.endpoint;
-                                        let mut idle_redials = 0;
-                                        let outcome = 'sessions: loop {
-                                            let reconnectable = endpoint.protocol != Protocol::Raw;
-                                            let mut saw_traffic = false;
+                            let result: Result<()> = async {
+                                let mut incoming = incoming;
+                                let connected = outbound.dial_for().await?;
+                                let mut outgoing = connected.io;
+                                let mut endpoint = connected.endpoint;
+                                let mut idle_redials = 0;
+                                let outcome = 'sessions: loop {
+                                    let mut saw_traffic = false;
                                             let exit = 'forward: loop {
                                                 tokio::select! {
                                                     received = incoming.recv() => match received {
@@ -148,14 +138,14 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<()> {
                                                                 }
                                                             }
                                                         }
-                                                        Ok(None) if reconnectable => {
-                                                            break 'forward DatagramExit::Reconnect(anyhow!("outbound datagram session closed"));
+                                                        Ok(None) => {
+                                                            break 'forward DatagramExit::Reconnect(
+                                                                anyhow!("outbound datagram session closed"),
+                                                            );
                                                         }
-                                                        Ok(None) => break 'forward DatagramExit::Finished,
-                                                        Err(error) if reconnectable => {
+                                                        Err(error) => {
                                                             break 'forward DatagramExit::Reconnect(error.into());
                                                         }
-                                                        Err(error) => break 'forward DatagramExit::Failed(error.into()),
                                                     },
                                                 }
                                             };
@@ -191,16 +181,12 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<()> {
                                                                 drop(incoming.shutdown().await);
                                                                 break 'sessions Ok(());
                                                             }
-                                                            dialed = outbound.dial_for(true) => dialed,
+                                                            dialed = outbound.dial_for() => dialed,
                                                         };
                                                         match dialed {
                                                             Ok(next) => {
                                                                 endpoint = next.endpoint;
-                                                                let Io::Datagram(pipe) = next.io
-                                                                else {
-                                                                    bail!("datagram dial returned a stream transport")
-                                                                };
-                                                                outgoing = pipe;
+                                                                outgoing = next.io;
                                                                 info!(inbound = %tag, outbound = %endpoint, "outbound session re-established");
                                                                 continue 'sessions;
                                                             }
@@ -227,10 +213,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<()> {
                                                 }
                                             }
                                         };
-                                        outcome?;
-                                    }
-                                    _ => bail!("stream and datagram transports cannot be combined"),
-                                }
+                                outcome?;
                                 Ok(())
                             }.await;
                             if let Err(error) = result {
