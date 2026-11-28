@@ -48,109 +48,112 @@ async fn main() -> Result<()> {
         )
         .with_target(false)
         .init();
-    let Cli {
-        inbound,
-        outbound,
-        route,
-        final_outbound,
-        connect_timeout_ms,
-        outbound_timeout_ms,
-        max_connections,
-    } = Cli::parse();
-    let inbounds = inbound
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let (tag, address) = value
-                .split_once('=')
-                .map_or((format!("in-{index}"), value.as_str()), |(tag, address)| {
-                    (tag.to_owned(), address)
-                });
-            Ok(InboundConfig {
-                tag,
-                listen: address.parse()?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut outbounds: Vec<OutboundConfig> = Vec::new();
-    for value in outbound {
-        let (tag, address) = value.split_once('=').unwrap_or(("out", value.as_str()));
-        let endpoint = address.parse()?;
-        if let Some(outbound) = outbounds.iter_mut().find(|outbound| outbound.tag == tag) {
-            outbound.endpoints.push(endpoint);
-        } else {
-            outbounds.push(OutboundConfig {
-                tag: tag.to_owned(),
-                endpoints: vec![endpoint],
-                connect_timeout_ms,
-            });
-        }
-    }
-    let mut timeouts = HashMap::new();
-    for value in outbound_timeout_ms {
-        let (tag, timeout) = value
-            .split_once('=')
-            .context("outbound timeout must be OUTBOUND=MILLISECONDS")?;
-        ensure!(
-            timeouts.insert(tag.to_owned(), timeout.parse()?).is_none(),
-            "duplicate outbound timeout for {tag}"
-        );
-    }
-    for outbound in &mut outbounds {
-        if let Some(timeout) = timeouts.remove(&outbound.tag) {
-            outbound.connect_timeout_ms = timeout;
-        }
-    }
-    ensure!(
-        timeouts.is_empty(),
-        "outbound timeout references an unknown tag"
-    );
-    let config = Config {
-        inbounds,
-        route: RouteConfig {
-            rules: route
-                .into_iter()
-                .map(|value| {
-                    let (inbound, outbound) = value
-                        .split_once('=')
-                        .context("route must be INBOUND=OUTBOUND")?;
-                    Ok(RouteRule {
-                        inbound: inbound.to_owned(),
-                        outbound: outbound.to_owned(),
-                    })
-                })
-                .collect::<Result<_>>()?,
-            final_outbound: final_outbound.unwrap_or_else(|| {
-                outbounds
-                    .first()
-                    .map_or_else(Default::default, |outbound| outbound.tag.clone())
-            }),
-        },
-        outbounds,
-        max_connections,
-    };
+    let config = Cli::parse().into_config()?;
     let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
             #[cfg(unix)]
-            {
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(mut terminate) => {
-                        tokio::select! {
-                            _ = terminate.recv() => {}
-                            _ = tokio::signal::ctrl_c() => {}
-                        }
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut terminate) => {
+                    tokio::select! {
+                        _ = terminate.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
                     }
-                    Err(_) => {
-                        tokio::signal::ctrl_c().await.ok();
-                    }
+                }
+                Err(_) => {
+                    drop(tokio::signal::ctrl_c().await);
                 }
             }
             #[cfg(not(unix))]
-            tokio::signal::ctrl_c().await.ok();
+            drop(tokio::signal::ctrl_c().await);
             shutdown.cancel();
         }
     });
     run(config, shutdown).await
+}
+
+impl Cli {
+    fn into_config(self) -> Result<Config> {
+        let Self {
+            inbound,
+            outbound,
+            route,
+            final_outbound,
+            connect_timeout_ms,
+            outbound_timeout_ms,
+            max_connections,
+        } = self;
+        let inbounds = inbound
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let (tag, address) = value.split_once('=').map_or_else(
+                    || (format!("in-{index}"), value.as_str()),
+                    |(tag, address)| (tag.to_owned(), address),
+                );
+                Ok(InboundConfig {
+                    tag,
+                    listen: address.parse()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut outbounds: Vec<OutboundConfig> = Vec::new();
+        for value in outbound {
+            let (tag, address) = value.split_once('=').unwrap_or(("out", value.as_str()));
+            let endpoint = address.parse()?;
+            if let Some(outbound) = outbounds.iter_mut().find(|outbound| outbound.tag == tag) {
+                outbound.endpoints.push(endpoint);
+            } else {
+                outbounds.push(OutboundConfig {
+                    tag: tag.to_owned(),
+                    endpoints: vec![endpoint],
+                    connect_timeout_ms,
+                });
+            }
+        }
+        let mut timeouts = HashMap::new();
+        for value in outbound_timeout_ms {
+            let (tag, timeout) = value
+                .split_once('=')
+                .context("outbound timeout must be OUTBOUND=MILLISECONDS")?;
+            ensure!(
+                timeouts.insert(tag.to_owned(), timeout.parse()?).is_none(),
+                "duplicate outbound timeout for {tag}"
+            );
+        }
+        for outbound in &mut outbounds {
+            if let Some(timeout) = timeouts.remove(&outbound.tag) {
+                outbound.connect_timeout_ms = timeout;
+            }
+        }
+        ensure!(
+            timeouts.is_empty(),
+            "outbound timeout references an unknown tag"
+        );
+        Ok(Config {
+            inbounds,
+            route: RouteConfig {
+                rules: route
+                    .into_iter()
+                    .map(|value| {
+                        let (inbound, outbound) = value
+                            .split_once('=')
+                            .context("route must be INBOUND=OUTBOUND")?;
+                        Ok(RouteRule {
+                            inbound: inbound.to_owned(),
+                            outbound: outbound.to_owned(),
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+                final_outbound: final_outbound.unwrap_or_else(|| {
+                    outbounds
+                        .first()
+                        .map_or_else(Default::default, |outbound| outbound.tag.clone())
+                }),
+            },
+            outbounds,
+            max_connections,
+        })
+    }
 }
