@@ -11,12 +11,10 @@ use std::{
 };
 
 use etherparse::{
-    IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, NetSlice, SlicedPacket, TcpHeader,
-    TcpOptionElement, TransportSlice,
+    IpHeaders, Ipv4Extensions, Ipv4Header, Ipv6Extensions, Ipv6Header, NetSlice, PacketBuilder,
+    SlicedPacket, TcpHeader, TcpOptionElement, TransportSlice,
 };
 use rand::random;
-
-use crate::DEFAULT_PATH_MTU;
 
 pub(crate) const FIN: u8 = 0x01;
 pub(crate) const SYN: u8 = 0x02;
@@ -30,6 +28,7 @@ const WS_SCALE: u8 = 7;
 pub(crate) const ACK_THRESHOLD: u32 = 32_768;
 
 const IP_TTL: u8 = 64;
+const PATH_MTU: usize = 1500;
 
 static IP_ID: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(random()));
 
@@ -50,18 +49,34 @@ pub(crate) fn build_packet(
     flags: u8,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
-    if src.is_ipv4() != dst.is_ipv4() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "FCP source and destination address families must match",
-        ));
-    }
-    let ip_header_len = if src.is_ipv6() {
-        Ipv6Header::LEN
-    } else {
-        Ipv4Header::MIN_LEN
+    let ip = match (src.ip(), dst.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => IpHeaders::Ipv4(
+            Ipv4Header {
+                identification: IP_ID.fetch_add(1, Ordering::Relaxed),
+                time_to_live: IP_TTL,
+                source: source.octets(),
+                destination: destination.octets(),
+                ..Ipv4Header::default()
+            },
+            Ipv4Extensions::default(),
+        ),
+        (IpAddr::V6(source), IpAddr::V6(destination)) => IpHeaders::Ipv6(
+            Ipv6Header {
+                hop_limit: IP_TTL,
+                source: source.octets(),
+                destination: destination.octets(),
+                ..Ipv6Header::default()
+            },
+            Ipv6Extensions::default(),
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FCP source and destination address families must match",
+            ));
+        }
     };
-    let payload_budget = DEFAULT_PATH_MTU as usize - ip_header_len - TcpHeader::MIN_LEN;
+    let payload_budget = PATH_MTU - ip.header_len() - TcpHeader::MIN_LEN;
     if payload.len() > payload_budget {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -82,54 +97,11 @@ pub(crate) fn build_packet(
         ])
         .map_err(io::Error::other)?;
     }
-    let Ok(payload_length) = u16::try_from(tcp.header_len() + payload.len()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "FCP segment exceeds the 65535-byte IP payload budget",
-        ));
-    };
-    let mut packet = Vec::with_capacity(ip_header_len + tcp.header_len() + payload.len());
-    match (src.ip(), dst.ip()) {
-        (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
-            let mut ip = Ipv4Header::new(
-                payload_length,
-                IP_TTL,
-                IpNumber::TCP,
-                src_ip.octets(),
-                dst_ip.octets(),
-            )
-            .map_err(io::Error::other)?;
-            ip.dont_fragment = true;
-            ip.identification = IP_ID.fetch_add(1, Ordering::Relaxed);
-            tcp.checksum = tcp
-                .calc_checksum_ipv4(&ip, payload)
-                .map_err(io::Error::other)?;
-            ip.write(&mut packet)?;
-        }
-        (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) => {
-            let ip = Ipv6Header {
-                traffic_class: 0,
-                flow_label: Ipv6FlowLabel::default(),
-                payload_length,
-                next_header: IpNumber::TCP,
-                hop_limit: IP_TTL,
-                source: src_ip.octets(),
-                destination: dst_ip.octets(),
-            };
-            tcp.checksum = tcp
-                .calc_checksum_ipv6(&ip, payload)
-                .map_err(io::Error::other)?;
-            ip.write(&mut packet)?;
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "FCP source and destination address families must match",
-            ));
-        }
-    }
-    tcp.write(&mut packet)?;
-    packet.extend_from_slice(payload);
+    let builder = PacketBuilder::ip(ip).tcp_header(tcp);
+    let mut packet = Vec::with_capacity(builder.size(payload.len()));
+    builder
+        .write_to_vec(&mut packet, payload)
+        .map_err(io::Error::other)?;
     Ok(packet)
 }
 

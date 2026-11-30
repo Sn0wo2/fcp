@@ -1,8 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use fcp::endpoint::Endpoint;
+use crate::endpoint::Endpoint;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::exhaustive_structs)]
 pub struct Config {
@@ -13,7 +13,7 @@ pub struct Config {
     pub max_connections: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::exhaustive_structs, clippy::module_name_repetitions)]
 pub struct InboundConfig {
@@ -21,7 +21,7 @@ pub struct InboundConfig {
     pub listen: Endpoint,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::exhaustive_structs, clippy::module_name_repetitions)]
 pub struct OutboundConfig {
@@ -31,7 +31,7 @@ pub struct OutboundConfig {
     pub connect_timeout_ms: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::exhaustive_structs, clippy::module_name_repetitions)]
 pub struct RouteConfig {
@@ -41,7 +41,7 @@ pub struct RouteConfig {
     pub final_outbound: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::exhaustive_structs)]
 pub struct RouteRule {

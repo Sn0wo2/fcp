@@ -1,10 +1,11 @@
+#![deny(unsafe_code)]
+
+pub mod config;
 pub mod endpoint;
-pub mod inbound;
-pub mod outbound;
+mod pipe;
+#[allow(unsafe_code)]
 mod platform;
 mod rawtcp;
-pub mod transport;
-mod udpedge;
+pub mod router;
+mod udp;
 mod utils;
-
-pub const DEFAULT_PATH_MTU: u32 = 1500;

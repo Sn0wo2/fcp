@@ -2,15 +2,19 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::{CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice, str,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
-use fcp_abi as abi;
+use fcp::{config::Config, router::run};
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 
 #[allow(non_camel_case_types)]
 pub type fcp_ffi_handle = u64;
@@ -38,38 +42,28 @@ pub enum fcp_ffi_status {
     InternalError = 4,
 }
 
-static TRANSPORTS: LazyLock<Mutex<HashMap<fcp_ffi_handle, Arc<abi::Transport>>>> =
+struct Transport {
+    stop: oneshot::Sender<()>,
+    outcome: Arc<OnceLock<Result<(), String>>>,
+    worker: thread::JoinHandle<()>,
+}
+
+static TRANSPORTS: LazyLock<Mutex<HashMap<fcp_ffi_handle, Transport>>> =
     LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-fn fail(error: &abi::Error) -> fcp_ffi_status {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = CString::new(error.message.as_str()).ok();
-    });
-    match error.status {
-        abi::STATUS_INVALID_ARGUMENT => fcp_ffi_status::InvalidArgument,
-        abi::STATUS_INVALID_HANDLE => fcp_ffi_status::InvalidHandle,
-        abi::STATUS_TRANSPORT_ERROR => fcp_ffi_status::TransportError,
-        _ => fcp_ffi_status::InternalError,
-    }
-}
-
-fn finish<T>(result: abi::Result<T>, commit: impl FnOnce(T)) -> fcp_ffi_status {
-    match result {
-        Ok(value) => {
-            commit(value);
-            fcp_ffi_status::Ok
-        }
-        Err(error) => fail(&error),
-    }
+fn fail(status: fcp_ffi_status, message: impl Into<Vec<u8>>) -> fcp_ffi_status {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = CString::new(message).ok());
+    status
 }
 
 #[unsafe(no_mangle)]
 pub const extern "C" fn fcp_ffi_abi_version() -> u32 {
-    abi::ABI_VERSION
+    3
 }
 
 #[unsafe(no_mangle)]
@@ -94,48 +88,93 @@ pub unsafe extern "C" fn fcp_ffi_start(
     out_handle: *mut fcp_ffi_handle,
 ) -> fcp_ffi_status {
     if out_handle.is_null() {
-        return fail(&abi::Error::new(
-            abi::STATUS_INVALID_ARGUMENT,
+        return fail(
+            fcp_ffi_status::InvalidArgument,
             "out_handle pointer is null",
-        ));
+        );
     }
     unsafe { out_handle.write(0) };
     if config_json.is_null() {
-        return fail(&abi::Error::new(
-            abi::STATUS_INVALID_ARGUMENT,
+        return fail(
+            fcp_ffi_status::InvalidArgument,
             "config JSON pointer is null",
-        ));
+        );
     }
     if !(1..=(16 * 1024 * 1024)).contains(&config_json_len) {
-        return fail(&abi::Error::new(
-            abi::STATUS_INVALID_ARGUMENT,
+        return fail(
+            fcp_ffi_status::InvalidArgument,
             "config JSON length must be between 1 byte and 16 MiB",
-        ));
+        );
     }
-    let config_json =
+    let config: Config =
         match str::from_utf8(unsafe { slice::from_raw_parts(config_json, config_json_len) }) {
-            Ok(config_json) => config_json,
             Err(error) => {
-                return fail(&abi::Error::new(
-                    abi::STATUS_INVALID_ARGUMENT,
+                return fail(
+                    fcp_ffi_status::InvalidArgument,
                     format!("config JSON is not valid UTF-8: {error}"),
-                ));
+                );
             }
+            Ok(config_json) => match serde_json::from_str(config_json) {
+                Ok(config) => config,
+                Err(error) => {
+                    return fail(
+                        fcp_ffi_status::InvalidArgument,
+                        format!("invalid config JSON: {error}"),
+                    );
+                }
+            },
         };
-    finish(
-        abi::Transport::from_config_json(config_json).and_then(|transport| {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            if id == 0 {
-                return Err(abi::Error::new(
-                    abi::STATUS_INTERNAL_ERROR,
-                    "handle space exhausted",
-                ));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return fail(
+                fcp_ffi_status::TransportError,
+                format!("failed to build runtime: {error}"),
+            );
+        }
+    };
+    let (stop, stopped) = oneshot::channel();
+    let outcome = Arc::new(OnceLock::new());
+    let worker = thread::Builder::new()
+        .name("fcp-transport".to_owned())
+        .spawn({
+            let outcome = outcome.clone();
+            move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    runtime.block_on(run(config, async { stopped.await.unwrap_or_default() }))
+                }));
+                runtime.shutdown_timeout(Duration::from_secs(1));
+                outcome.get_or_init(|| match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(format!("{error:#}")),
+                    Err(_) => Err("transport worker panicked".to_owned()),
+                });
             }
-            TRANSPORTS.lock().insert(id, transport);
-            Ok(id)
-        }),
-        |handle| unsafe { out_handle.write(handle) },
-    )
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            return fail(
+                fcp_ffi_status::TransportError,
+                format!("failed to spawn transport worker: {error}"),
+            );
+        }
+    };
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    TRANSPORTS.lock().insert(
+        id,
+        Transport {
+            stop,
+            outcome,
+            worker,
+        },
+    );
+    unsafe { out_handle.write(id) };
+    fcp_ffi_status::Ok
 }
 
 #[unsafe(no_mangle)]
@@ -144,26 +183,30 @@ pub extern "C" fn fcp_ffi_transport_state(handle: fcp_ffi_handle) -> fcp_ffi_sta
         .lock()
         .get(&handle)
         .map_or(fcp_ffi_state::Unknown, |transport| {
-            match transport.state() {
-                abi::STATE_STOPPED => fcp_ffi_state::Stopped,
-                abi::STATE_RUNNING => fcp_ffi_state::Running,
-                abi::STATE_FAILED => fcp_ffi_state::Failed,
-                _ => fcp_ffi_state::Unknown,
+            match transport.outcome.get() {
+                None => fcp_ffi_state::Running,
+                Some(Ok(())) => fcp_ffi_state::Stopped,
+                Some(Err(_)) => fcp_ffi_state::Failed,
             }
         })
 }
 
 #[unsafe(no_mangle)]
-#[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn fcp_ffi_stop(handle: fcp_ffi_handle) -> fcp_ffi_status {
-    let transport = TRANSPORTS.lock().remove(&handle);
-    let Some(transport) = transport else {
-        return fail(&abi::Error::new(
-            abi::STATUS_INVALID_HANDLE,
+pub extern "C" fn fcp_ffi_stop(handle: fcp_ffi_handle) -> fcp_ffi_status {
+    let Some(transport) = TRANSPORTS.lock().remove(&handle) else {
+        return fail(
+            fcp_ffi_status::InvalidHandle,
             "transport handle is invalid or already stopped",
-        ));
+        );
     };
-    finish(transport.stop(), |_| {})
+    drop(transport.stop);
+    if transport.worker.join().is_err() {
+        return fail(
+            fcp_ffi_status::InternalError,
+            "transport worker thread failed to join",
+        );
+    }
+    fcp_ffi_status::Ok
 }
 
 #[unsafe(no_mangle)]
@@ -173,37 +216,30 @@ pub unsafe extern "C" fn fcp_ffi_error(
     out_error: *mut *const c_char,
 ) -> fcp_ffi_status {
     if out_error.is_null() {
-        return fail(&abi::Error::new(
-            abi::STATUS_INVALID_ARGUMENT,
-            "out_error pointer is null",
-        ));
+        return fail(fcp_ffi_status::InvalidArgument, "out_error pointer is null");
     }
     unsafe { out_error.write(ptr::null()) };
-    let result = TRANSPORTS
+    let Some(outcome) = TRANSPORTS
         .lock()
         .get(&handle)
-        .map(|transport| transport.error())
-        .ok_or_else(|| {
-            abi::Error::new(
-                abi::STATUS_INVALID_HANDLE,
-                "transport handle is invalid or already stopped",
-            )
-        })
-        .and_then(|error| {
-            error.map_or(Ok(None), |message| {
-                CString::new(message).map(Some).map_err(|_| {
-                    abi::Error::new(
-                        abi::STATUS_INTERNAL_ERROR,
-                        "transport error message contains NUL",
-                    )
-                })
-            })
-        });
-    finish(result, |error| {
-        if let Some(error) = error {
-            let pointer = error.as_ptr();
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
-            unsafe { out_error.write(pointer) };
-        }
-    })
+        .map(|transport| transport.outcome.clone())
+    else {
+        return fail(
+            fcp_ffi_status::InvalidHandle,
+            "transport handle is invalid or already stopped",
+        );
+    };
+    let Some(Err(message)) = outcome.get() else {
+        return fcp_ffi_status::Ok;
+    };
+    let Ok(message) = CString::new(message.as_str()) else {
+        return fail(
+            fcp_ffi_status::InternalError,
+            "transport error message contains NUL",
+        );
+    };
+    let pointer = message.as_ptr();
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(message));
+    unsafe { out_error.write(pointer) };
+    fcp_ffi_status::Ok
 }

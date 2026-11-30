@@ -1,34 +1,19 @@
 use std::{fmt, str::FromStr};
 
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::utils::FORBIDDEN_CHARS;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[non_exhaustive]
-pub enum Protocol {
-    #[serde(rename = "fcp")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Protocol {
     Fcp,
-    #[serde(rename = "udp")]
     Udp,
 }
 
-impl fmt::Display for Protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Fcp => "fcp",
-            Self::Udp => "udp",
-        })
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
-#[non_exhaustive]
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Endpoint {
-    pub protocol: Protocol,
-    pub address: String,
+    pub(crate) protocol: Protocol,
+    pub(crate) address: String,
 }
 
 impl FromStr for Endpoint {
@@ -44,7 +29,7 @@ impl FromStr for Endpoint {
             _ => bail!("unsupported protocol {scheme}; use fcp or udp"),
         };
         if address.is_empty()
-            || address.contains(FORBIDDEN_CHARS)
+            || address.contains(['/', '?', '#', '@', ' ', '\t', '\r', '\n'])
             || !address.rsplit_once(':').is_some_and(|(host, port)| {
                 !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
             })
@@ -69,14 +54,12 @@ impl TryFrom<String> for Endpoint {
     }
 }
 
-impl From<Endpoint> for String {
-    fn from(value: Endpoint) -> Self {
-        value.to_string()
-    }
-}
-
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://{}", self.protocol, self.address)
+        let scheme = match self.protocol {
+            Protocol::Fcp => "fcp",
+            Protocol::Udp => "udp",
+        };
+        write!(f, "{scheme}://{}", self.address)
     }
 }

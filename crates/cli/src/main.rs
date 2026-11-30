@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use fcp_engine::config::{Config, InboundConfig, OutboundConfig, RouteConfig, RouteRule};
-use fcp_engine::router::run;
-use tokio_util::sync::CancellationToken;
+use fcp::{
+    config::{Config, InboundConfig, OutboundConfig, RouteConfig, RouteRule},
+    router::run,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -49,28 +50,20 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
     let config = Cli::parse().into_config()?;
-    let shutdown = CancellationToken::new();
-    tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            #[cfg(unix)]
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut terminate) => {
-                    tokio::select! {
-                        _ = terminate.recv() => {}
-                        _ = tokio::signal::ctrl_c() => {}
-                    }
-                }
-                Err(_) => {
-                    drop(tokio::signal::ctrl_c().await);
-                }
+    let signal = tokio::spawn(async {
+        #[cfg(unix)]
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
             }
-            #[cfg(not(unix))]
-            drop(tokio::signal::ctrl_c().await);
-            shutdown.cancel();
+            return;
         }
+        drop(tokio::signal::ctrl_c().await);
     });
-    run(config, shutdown).await
+    run(config, async { signal.await.unwrap_or_default() }).await
 }
 
 impl Cli {
