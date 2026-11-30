@@ -23,8 +23,8 @@ Runtime packaging places the matching DLL next to the executable together with
 the matching driver (`WinDivert32.sys` for x86 or `WinDivert64.sys` for x64).
 
 ARM64: no official ARM64 driver exists upstream (WinDivert issue #236/#379).
-The FCP backend on ARM64 dynamically loads whatever `WinDivert.dll` is found
-via the standard DLL search path, so a user-supplied ARM64 build of
+The FCP backend on ARM64 dynamically loads `WinDivert.dll` from the directory
+containing the executable, so a user-supplied ARM64 build of
 `WinDivert.dll` plus a `WinDivert64.sys` ARM64 driver (built from source with
 the WDK and loaded in test-signing mode) works without any code change. Both
 the DLL and the driver must be ARM64 binaries.

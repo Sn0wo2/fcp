@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fcp", "crates/fcp-abi", "crates/fcp-engine", "crates/fcp-ffi", "crates/cli"]
+members = ["crates/fcp", "crates/fcp-ffi", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,21 +10,18 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0.104"
-etherparse = "0.21.0"
+cfg-if = "1.0.5"
+etherparse = "0.21.1"
 libloading = "0.9.1"
 libc = "0.2.191"
 parking_lot = "0.13"
 rand = "0.10.4"
-rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "event"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 socket2 = "0.6.5"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.44"
 fcp = { path = "crates/fcp" }
-fcp-abi = { path = "crates/fcp-abi" }
-fcp-engine = { path = "crates/fcp-engine" }
 clap = { version = "4.6.7", features = ["derive"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
