@@ -50,22 +50,29 @@ fn packet_roundtrip_preserves_segment_fields() {
         (addr(40000), addr(9000), Ipv4Header::MIN_LEN),
         (ipv6_addr(40000), ipv6_addr(9000), Ipv6Header::LEN),
     ] {
-        let packet = build_packet(src, dst, 0x1122_3344, 0x5566_7788, PSH | ACK, &payload);
+        let packet = build_headers(src, dst, 0x1122_3344, 0x5566_7788, PSH | ACK, &payload);
         assert!(packet.is_ok());
-        let packet = packet.unwrap_or_default();
+        let packet = [packet.unwrap_or_default().as_slice(), &payload].concat();
         assert_eq!(
             packet.len(),
-            header_len + TcpHeader::MIN_LEN + payload.len()
+            header_len + TcpHeader::MIN_LEN + MARKER.len() + payload.len()
         );
         let segment = SlicedPacket::from_ip(&packet)
             .ok()
-            .and_then(|sliced| segment_from_sliced(&sliced, 0));
+            .and_then(|sliced| segment_from_sliced(&sliced, 0, bytes::Bytes::copy_from_slice));
         assert!(segment.is_some());
         let Some(segment) = segment else { return };
         assert_eq!(segment.src, src);
         assert_eq!(segment.dst, dst);
         assert_eq!(segment.seq, 0x1122_3344);
-        assert_eq!(segment.ack_num, 0x5566_7788);
+        assert_eq!(
+            u32::from_be_bytes(
+                packet[header_len + 8..header_len + 12]
+                    .try_into()
+                    .unwrap_or_default()
+            ),
+            0x5566_7788
+        );
         assert!(segment.flags & (SYN | ACK) != (SYN | ACK));
         assert_eq!(segment.flags, PSH | ACK);
         assert_eq!(segment.payload, payload);
@@ -74,145 +81,146 @@ fn packet_roundtrip_preserves_segment_fields() {
 
 #[test]
 fn build_rejects_oversized_and_mismatched_families() {
-    let oversized = build_packet(addr(1), addr(2), 0, 0, ACK, &[0; 1461]);
+    let oversized = build_headers(addr(1), addr(2), 0, 0, ACK, &[0; 1461]);
     assert!(oversized.is_err());
     let ipv6 = SocketAddr::new(
         IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
         1,
     );
-    assert!(build_packet(ipv6, addr(2), 0, 0, ACK, &[]).is_err());
+    assert!(build_headers(ipv6, addr(2), 0, 0, ACK, &[]).is_err());
 }
 
 #[test]
-fn established_client_advances_send_and_receive() {
-    let mut client = Session {
-        snd_isn: 100,
-        snd_nxt: 101,
-        rcv_nxt: 101,
-        unacked: 0,
-        last_rx: Instant::now(),
-    };
-    assert_eq!(client.send_data(0), (101, 101));
-    assert_eq!(client.send_data(10), (101, 101));
-    assert_eq!(client.snd_nxt, 111);
-    assert_eq!(client.observe(5000, 20), (111, 5020, 20));
-    assert_eq!(client.rcv_nxt, 5020);
-    assert_eq!(client.observe(5000, 20), (111, 5020, 40));
+#[allow(clippy::panic_in_result_fn)]
+fn data_needs_no_handshake() -> io::Result<()> {
+    for (flags, data) in [
+        (SYN | PSH, &b"hello"[..]),
+        (PSH, &b"later"[..]),
+        (PSH | ACK, &b""[..]),
+    ] {
+        let header = build_headers(addr(1000), addr(2000), u32::MAX, 0, flags, data)?;
+        let mut frame = [header.as_slice(), data].concat();
+        let parsed = SlicedPacket::from_ip(&frame).map_err(io::Error::other)?;
+        let segment = segment_from_sliced(&parsed, 0, bytes::Bytes::copy_from_slice)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        assert_eq!(segment.flags, flags);
+        assert_eq!(segment.payload, data);
+        let mut session = Session {
+            seq: 1,
+            ack: None,
+            first: false,
+        };
+        session.observe(&segment);
+        assert_eq!(
+            session.ack,
+            Some(u32::MAX.wrapping_add(u32::from(flags & SYN != 0) + data.len() as u32))
+        );
+        drop(parsed);
+        frame[header.len() - 1] ^= 1;
+        let parsed = SlicedPacket::from_ip(&frame).map_err(io::Error::other)?;
+        assert!(segment_from_sliced(&parsed, 0, bytes::Bytes::copy_from_slice).is_none());
+    }
+    Ok(())
 }
 
 #[test]
-fn server_session_answers_and_bookkeeps() {
-    let mut session = Session::new(0x0BAD_0000);
-    assert_eq!(session.rcv_nxt, 0x0BAD_0001);
-    assert_eq!(session.observe(0x0BAD_0000, 100).1, 0x0BAD_0064);
-    assert_eq!(session.observe(0x0BAD_0000, 100).1, 0x0BAD_0064);
-    assert_eq!(session.send_data(30).0, session.snd_isn.wrapping_add(1));
-    assert_eq!(session.snd_nxt, session.snd_isn.wrapping_add(31));
-    assert_eq!(session.rcv_nxt, 0x0BAD_0064);
-    assert!(!session.is_idle());
+#[ignore = "deterministic packet mutation campaign"]
+#[allow(clippy::panic_in_result_fn)]
+fn fuzz_ip_segments() -> io::Result<()> {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(9293);
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        let header = build_headers(
+            SocketAddr::new(ip, 1234),
+            SocketAddr::new(ip, 5678),
+            1,
+            2,
+            PSH | ACK,
+            &[42; 64],
+        )?;
+        let seed = [header.as_slice(), &[42; 64]].concat();
+        let mut packet = bytes::BytesMut::with_capacity(256);
+        for _ in 0..100_000 {
+            packet.clear();
+            packet.extend_from_slice(&seed);
+            for _ in 0..rng.random_range(1..=8) {
+                packet[rng.random_range(0..seed.len())] ^= rng.random::<u8>();
+            }
+            if rng.random::<bool>() {
+                packet.truncate(rng.random_range(0..seed.len()));
+            }
+            let bytes = packet.split().freeze();
+            if let Ok(sliced) = SlicedPacket::from_ip(&bytes)
+                && let Some(segment) = segment_from_sliced(&sliced, 0, |p| bytes.slice_ref(p))
+            {
+                assert!(segment.payload.len() <= bytes.len());
+                assert_eq!(segment.src.is_ipv4(), segment.dst.is_ipv4());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
-fn unacked_crosses_the_ack_threshold_then_resets() {
-    let mut session = Session::new(1);
-    assert_eq!(
-        session.observe(1, ACK_THRESHOLD as usize / 2).2,
-        ACK_THRESHOLD / 2
-    );
-    assert!(session.observe(2, ACK_THRESHOLD as usize / 2).2 >= ACK_THRESHOLD);
-    session.reset_unacked();
-    assert_eq!(session.observe(3, 10).2, 10);
-}
-
-#[test]
-fn syn_carries_mss_and_window_scale() {
-    let syn = build_packet(addr(40000), addr(9000), 5, 0, SYN, &[]).unwrap_or_default();
-    assert_eq!(syn.len(), 48);
-    assert_eq!(
-        &syn[40..48],
-        &[0x02, 0x04, 0x05, 0xB4, 0x03, 0x03, 0x07, 0x00]
-    );
-    let segment = SlicedPacket::from_ip(&syn)
-        .ok()
-        .and_then(|sliced| segment_from_sliced(&sliced, 0));
-    assert!(segment.is_some(), "SYN segment must parse");
-    let Some(segment) = segment else { return };
-    assert_eq!(segment.flags, SYN);
-    assert_eq!(segment.payload.len(), 0);
-    let syn_ack = build_packet(addr(9000), addr(40000), 7, 6, SYN | ACK, &[]).unwrap_or_default();
-    assert_eq!(syn_ack.len(), 48);
-    assert_eq!(
-        &syn_ack[40..48],
-        &[0x02, 0x04, 0x05, 0xB4, 0x03, 0x03, 0x07, 0x00]
-    );
-    let segment = SlicedPacket::from_ip(&syn_ack)
-        .ok()
-        .and_then(|sliced| segment_from_sliced(&sliced, 0));
-    assert!(segment.is_some(), "SYN-ACK segment must parse");
-    let Some(segment) = segment else { return };
-    assert_eq!(segment.flags, SYN | ACK);
-}
-
-#[test]
-fn unknown_peer_resets_are_bounded_and_correct() {
-    let keepalive = Segment {
-        src: addr(40000),
-        dst: addr(9000),
-        seq: 0x0BAD_F00D,
-        ack_num: 0x1111_1111,
-        flags: ACK,
-        payload: Vec::new(),
+#[ignore = "UDP loopback and codec cost; run in release mode"]
+#[allow(clippy::panic_in_result_fn, clippy::print_stdout)]
+fn udp_codec_baseline() -> io::Result<()> {
+    use std::{
+        net::UdpSocket,
+        time::{Duration, Instant},
     };
-    assert_eq!(
-        unknown_reset(&keepalive),
-        Some((0x1111_1111, 0x0BAD_F00D, RST | ACK))
-    );
-    let bare = Segment {
-        src: addr(40000),
-        dst: addr(9000),
-        seq: 10,
-        ack_num: 0,
-        flags: PSH,
-        payload: b"data".to_vec(),
-    };
-    assert_eq!(unknown_reset(&bare), Some((0, 0, RST)));
-    let fin_data = Segment {
-        src: addr(40000),
-        dst: addr(9000),
-        seq: 10,
-        ack_num: 99,
-        flags: PSH | ACK | FIN,
-        payload: b"data".to_vec(),
-    };
-    assert_eq!(unknown_reset(&fin_data), Some((99, 15, RST | ACK)));
-    let packet = build_packet(addr(9000), addr(40000), 99, 15, RST | ACK, &[]);
-    assert!(packet.is_ok());
-    let reset = Segment {
-        src: addr(40000),
-        dst: addr(9000),
-        seq: 0,
-        ack_num: 0,
-        flags: RST,
-        payload: Vec::new(),
-    };
-    assert!(unknown_reset(&reset).is_none());
-    let syn = Segment {
-        src: addr(40000),
-        dst: addr(9000),
-        seq: 0,
-        ack_num: 0,
-        flags: SYN,
-        payload: Vec::new(),
-    };
-    assert!(unknown_reset(&syn).is_none());
-}
-
-#[test]
-fn idle_sessions_cross_the_reap_threshold() {
-    let mut session = Session::new(1);
-    let Some(past) = Instant::now().checked_sub(Duration::from_secs(300)) else {
-        return;
-    };
-    session.last_rx = past;
-    assert!(session.is_idle());
+    let tx = UdpSocket::bind("127.0.0.1:0")?;
+    let rx = UdpSocket::bind("127.0.0.1:0")?;
+    let (src, dst) = (tx.local_addr()?, rx.local_addr()?);
+    tx.connect(dst)?;
+    rx.set_read_timeout(Some(Duration::from_secs(2)))?;
+    for len in [64, 1200, 1400] {
+        let payload = vec![42; len];
+        let mut packet = Vec::with_capacity(1500);
+        let mut buf = [0; 1500];
+        let mut samples = [[0_u128; 7]; 2];
+        for round in 0..8 {
+            for i in 0..2 {
+                let mode = (round + i) % 2;
+                let start = Instant::now();
+                for seq in 0..5000 {
+                    let data = if mode == 0 {
+                        payload.as_slice()
+                    } else {
+                        let h = build_headers(src, dst, seq, 1, PSH | ACK, &payload)?;
+                        packet.clear();
+                        packet.extend_from_slice(&h);
+                        packet.extend_from_slice(&payload);
+                        packet.as_slice()
+                    };
+                    assert_eq!(tx.send(data)?, data.len());
+                    let n = rx.recv(&mut buf)?;
+                    assert_eq!(n, data.len());
+                    if mode == 1 {
+                        let sliced = SlicedPacket::from_ip(&buf[..n]).map_err(io::Error::other)?;
+                        let parsed = segment_from_sliced(&sliced, 0, |p| {
+                            assert_eq!(p.len(), len);
+                            bytes::Bytes::new()
+                        });
+                        assert!(std::hint::black_box(parsed).is_some());
+                    }
+                }
+                if round > 0 {
+                    samples[mode][round - 1] = start.elapsed().as_nanos() / 5000;
+                }
+            }
+        }
+        for times in &mut samples {
+            times.sort_unstable();
+        }
+        let (udp, codec) = (samples[0][3], samples[1][3]);
+        println!(
+            "{len} bytes: UDP {udp} ns, UDP+codec {codec} ns, delta {} ns",
+            codec as i128 - udp as i128
+        );
+    }
+    Ok(())
 }

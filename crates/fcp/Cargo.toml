@@ -1,32 +1,37 @@
 [package]
 name = "fcp"
 description = "FCP fake-TCP and UDP datagram transports with a config-driven routing engine"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
 
 [dependencies]
-anyhow.workspace = true
-cfg-if.workspace = true
-etherparse.workspace = true
-parking_lot.workspace = true
-rand.workspace = true
-serde.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
+arrayvec = "0.7.9"
+bytes = "1.12.2"
+cfg-if = "1.0.5"
+http = "1.6.0"
+etherparse = "0.21.1"
+parking_lot = "0.13"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1.44"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc.workspace = true
-socket2 = { workspace = true, features = ["all"] }
+libc = "0.2.191"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
-libc.workspace = true
+libc = "0.2.191"
 pcap = "2.5.0"
-socket2 = { workspace = true, features = ["all"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-libloading.workspace = true
+libloading = "0.9.1"
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["pipe"] }

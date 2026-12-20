@@ -1,134 +1,113 @@
-use std::{
-    collections::VecDeque,
-    future::poll_fn,
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    task::{Poll, Waker},
-};
+use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc};
 
-use parking_lot::{Mutex, MutexGuard};
-use tokio::{net::UdpSocket, task::JoinHandle};
-use tracing::{debug, trace};
+use parking_lot::Mutex;
+use tokio::net::UdpSocket;
 
-use crate::rawtcp::{
-    Flow,
-    fake_tcp::{ACK, RST},
-};
+use crate::rawtcp::{Capture, Flow};
 
 #[derive(Default)]
 struct QueueState {
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<bytes::Bytes>,
     bytes: usize,
     closed: bool,
-    waker: Option<Waker>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Queue(Arc<Mutex<QueueState>>);
+pub(crate) struct Queue(Arc<Inbox>);
 
-fn wake(mut state: MutexGuard<'_, QueueState>) {
-    let waker = state.waker.take();
-    drop(state);
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<QueueState>,
+    ready: tokio::sync::Notify,
 }
 
 impl Queue {
-    pub(crate) fn push(&self, frame: Vec<u8>) {
-        let mut state = self.0.lock();
-        if state.closed || state.bytes + frame.len() > 256 * 1024 || state.frames.len() >= 512 {
-            trace!("datagram queue full; dropping frame");
-            return;
+    pub(crate) fn push(&self, frame: bytes::Bytes) -> Result<(), bytes::Bytes> {
+        let len = frame.len();
+        let mut state = self.0.state.lock();
+        if state.closed {
+            return Err(frame);
         }
-        state.bytes += frame.len();
+        if state.bytes + len > 256 * 1024 || state.frames.len() >= 512 {
+            drop(state);
+            crate::QueueOverflow::Datagram.record();
+            return Ok(());
+        }
+        let wake = state.frames.is_empty();
+        state.bytes += len;
         state.frames.push_back(frame);
-        wake(state);
+        drop(state);
+        if wake {
+            self.0.ready.notify_one();
+        }
+        Ok(())
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.0.state.lock();
         state.closed = true;
-        wake(state);
+        drop(state);
+        self.0.ready.notify_one();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.0.lock().closed
+        self.0.state.lock().closed
     }
 }
 
-pub(crate) enum Link {
+pub(crate) enum Pipe {
     Udp {
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
-        connected: bool,
+        queue: Queue,
     },
-    Fcp(Arc<Flow>),
-}
-
-pub(crate) struct Pipe {
-    pub(crate) queue: Queue,
-    pub(crate) link: Link,
-    pub(crate) pump: Option<JoinHandle<()>>,
+    Connected(UdpSocket),
+    Fcp {
+        flow: Arc<Flow>,
+        queue: Queue,
+    },
+    Client(Flow, Capture),
 }
 
 impl Pipe {
     pub(crate) async fn send(&self, data: &[u8]) -> io::Result<()> {
-        let sent = match &self.link {
-            Link::Udp {
-                socket,
-                peer,
-                connected,
-            } => {
-                let max_payload = if peer.is_ipv4() { 65507 } else { 65527 };
-                if data.len() > max_payload {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("udp datagram exceeds {max_payload} bytes"),
-                    ))
-                } else if *connected {
-                    socket.send(data).await.map(drop)
-                } else {
-                    socket.send_to(data, *peer).await.map(drop)
+        let n = match self {
+            Self::Connected(socket) => socket.send(data).await?,
+            Self::Udp { socket, peer, .. } => socket.send_to(data, *peer).await?,
+            Self::Fcp { flow, .. } => return flow.send(data),
+            Self::Client(flow, _) => return flow.send(data),
+        };
+        if n != data.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+    pub(crate) async fn recv(&mut self) -> Option<bytes::Bytes> {
+        let queue = match self {
+            Self::Client(flow, capture) => return flow.recv(capture).await,
+            Self::Udp { queue, .. } | Self::Fcp { queue, .. } => queue,
+            Self::Connected(_) => return None,
+        };
+        loop {
+            {
+                let mut state = queue.0.state.lock();
+                if let Some(frame) = state.frames.pop_front() {
+                    state.bytes -= frame.len();
+                    return Some(frame);
+                }
+                if state.closed {
+                    return None;
                 }
             }
-            Link::Fcp(flow) => flow.send(data),
-        };
-        match sent {
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                debug!(%error, "dropping undeliverable datagram");
-                Ok(())
-            }
-            sent => sent,
+            queue.0.ready.notified().await;
         }
-    }
-
-    pub(crate) async fn recv(&self) -> Option<Vec<u8>> {
-        poll_fn(|cx| {
-            let mut state = self.queue.0.lock();
-            if let Some(frame) = state.frames.pop_front() {
-                state.bytes -= frame.len();
-                return Poll::Ready(Some(frame));
-            }
-            if state.closed {
-                return Poll::Ready(None);
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
     }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        if let Link::Fcp(flow) = &self.link {
-            flow.control(RST | ACK);
-        }
-        self.queue.close();
-        if let Some(pump) = &self.pump {
-            pump.abort();
+        if let Self::Udp { queue, .. } | Self::Fcp { queue, .. } = self {
+            queue.close();
         }
     }
 }

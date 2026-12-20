@@ -7,28 +7,18 @@ use std::{
         LazyLock,
         atomic::{AtomicU16, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use etherparse::{
-    IpHeaders, Ipv4Extensions, Ipv4Header, Ipv6Extensions, Ipv6Header, NetSlice, PacketBuilder,
-    SlicedPacket, TcpHeader, TcpOptionElement, TransportSlice,
+    IpNumber, Ipv4Header, Ipv6Header, NetSlice, SlicedPacket, TcpHeader, TransportSlice,
 };
 use rand::random;
 
-pub(crate) const FIN: u8 = 0x01;
-pub(crate) const SYN: u8 = 0x02;
-pub(crate) const RST: u8 = 0x04;
-pub(crate) const PSH: u8 = 0x08;
-pub(crate) const ACK: u8 = 0x10;
-
-const WINDOW: u16 = u16::MAX;
-const WS_SCALE: u8 = 7;
-
-pub(crate) const ACK_THRESHOLD: u32 = 32_768;
-
+pub(crate) const SYN: u8 = 2;
+pub(crate) const PSH: u8 = 8;
+pub(crate) const ACK: u8 = 16;
+const MARKER: [u8; 4] = [253, 4, b'F', b'C'];
 const IP_TTL: u8 = 64;
-const PATH_MTU: usize = 1500;
 
 static IP_ID: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(random()));
 
@@ -36,76 +26,87 @@ pub(crate) struct Segment {
     pub(crate) src: SocketAddr,
     pub(crate) dst: SocketAddr,
     pub(crate) seq: u32,
-    pub(crate) ack_num: u32,
     pub(crate) flags: u8,
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: bytes::Bytes,
 }
 
-pub(crate) fn build_packet(
+pub(crate) fn build_headers(
     src: SocketAddr,
     dst: SocketAddr,
     seq: u32,
     ack_num: u32,
     flags: u8,
     payload: &[u8],
-) -> io::Result<Vec<u8>> {
-    let ip = match (src.ip(), dst.ip()) {
-        (IpAddr::V4(source), IpAddr::V4(destination)) => IpHeaders::Ipv4(
-            Ipv4Header {
-                identification: IP_ID.fetch_add(1, Ordering::Relaxed),
-                time_to_live: IP_TTL,
-                source: source.octets(),
-                destination: destination.octets(),
-                ..Ipv4Header::default()
-            },
-            Ipv4Extensions::default(),
-        ),
-        (IpAddr::V6(source), IpAddr::V6(destination)) => IpHeaders::Ipv6(
-            Ipv6Header {
-                hop_limit: IP_TTL,
-                source: source.octets(),
-                destination: destination.octets(),
-                ..Ipv6Header::default()
-            },
-            Ipv6Extensions::default(),
-        ),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "FCP source and destination address families must match",
-            ));
-        }
+) -> io::Result<arrayvec::ArrayVec<u8, 68>> {
+    let ip_len = if src.is_ipv4() {
+        Ipv4Header::MIN_LEN
+    } else {
+        Ipv6Header::LEN
     };
-    let payload_budget = PATH_MTU - ip.header_len() - TcpHeader::MIN_LEN;
+    let payload_budget = usize::from(crate::config::PATH_MTU.load(Ordering::Relaxed))
+        - ip_len
+        - TcpHeader::MIN_LEN
+        - MARKER.len();
     if payload.len() > payload_budget {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "FCP segment payload exceeds the path MTU budget",
         ));
     }
-    let mut tcp = TcpHeader::new(src.port(), dst.port(), seq, WINDOW);
+    let mut tcp = TcpHeader::new(src.port(), dst.port(), seq, u16::MAX);
     tcp.acknowledgment_number = ack_num;
-    tcp.fin = flags & FIN != 0;
     tcp.syn = flags & SYN != 0;
-    tcp.rst = flags & RST != 0;
     tcp.psh = flags & PSH != 0;
     tcp.ack = flags & ACK != 0;
-    if tcp.syn {
-        tcp.set_options(&[
-            TcpOptionElement::MaximumSegmentSize(payload_budget as u16),
-            TcpOptionElement::WindowScale(WS_SCALE),
-        ])
-        .map_err(io::Error::other)?;
+    tcp.set_options_raw(&MARKER).map_err(io::Error::other)?;
+    let mut headers = arrayvec::ArrayVec::new();
+    let len = (tcp.header_len() + payload.len()) as u16;
+    match (src.ip(), dst.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            let mut ip = Ipv4Header::new(
+                len,
+                IP_TTL,
+                IpNumber::TCP,
+                source.octets(),
+                destination.octets(),
+            )
+            .map_err(io::Error::other)?;
+            ip.identification = IP_ID.fetch_add(1, Ordering::Relaxed);
+            tcp.checksum = tcp
+                .calc_checksum_ipv4(&ip, payload)
+                .map_err(io::Error::other)?;
+            ip.write(&mut headers)?;
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            let ip = Ipv6Header {
+                payload_length: len,
+                next_header: IpNumber::TCP,
+                hop_limit: IP_TTL,
+                source: source.octets(),
+                destination: destination.octets(),
+                ..Ipv6Header::default()
+            };
+            tcp.checksum = tcp
+                .calc_checksum_ipv6(&ip, payload)
+                .map_err(io::Error::other)?;
+            ip.write(&mut headers)?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FCP source and destination address families must match",
+            ));
+        }
     }
-    let builder = PacketBuilder::ip(ip).tcp_header(tcp);
-    let mut packet = Vec::with_capacity(builder.size(payload.len()));
-    builder
-        .write_to_vec(&mut packet, payload)
-        .map_err(io::Error::other)?;
-    Ok(packet)
+    tcp.write(&mut headers)?;
+    Ok(headers)
 }
 
-pub(crate) fn segment_from_sliced(sliced: &SlicedPacket<'_>, scope_id: u32) -> Option<Segment> {
+pub(crate) fn segment_from_sliced(
+    sliced: &SlicedPacket<'_>,
+    scope_id: u32,
+    payload: impl FnOnce(&[u8]) -> bytes::Bytes,
+) -> Option<Segment> {
     let (src, dst) = match sliced.net.as_ref()? {
         NetSlice::Ipv4(ip) => (
             IpAddr::V4(ip.header().source_addr()),
@@ -120,22 +121,10 @@ pub(crate) fn segment_from_sliced(sliced: &SlicedPacket<'_>, scope_id: u32) -> O
     let Some(TransportSlice::Tcp(tcp)) = sliced.transport.as_ref() else {
         return None;
     };
-    let mut flags = 0;
-    if tcp.fin() {
-        flags |= FIN;
+    if tcp.options() != MARKER || !tcp.psh() || tcp.rst() || tcp.fin() || tcp.urg() {
+        return None;
     }
-    if tcp.syn() {
-        flags |= SYN;
-    }
-    if tcp.rst() {
-        flags |= RST;
-    }
-    if tcp.psh() {
-        flags |= PSH;
-    }
-    if tcp.ack() {
-        flags |= ACK;
-    }
+    let flags = PSH | if tcp.syn() { SYN } else { 0 } | if tcp.ack() { ACK } else { 0 };
     let endpoint = |ip: IpAddr, port: u16| match ip {
         IpAddr::V4(ip) => SocketAddr::from((ip, port)),
         IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)),
@@ -144,9 +133,8 @@ pub(crate) fn segment_from_sliced(sliced: &SlicedPacket<'_>, scope_id: u32) -> O
         src: endpoint(src, tcp.source_port()),
         dst: endpoint(dst, tcp.destination_port()),
         seq: tcp.sequence_number(),
-        ack_num: tcp.acknowledgment_number(),
         flags,
-        payload: tcp.payload().to_vec(),
+        payload: payload(tcp.payload()),
     })
 }
 
@@ -157,22 +145,6 @@ pub(crate) fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
                 && (a.scope_id() == b.scope_id() || a.scope_id() == 0 || b.scope_id() == 0)
         }
         _ => a == b,
-    }
-}
-
-pub(crate) fn unknown_reset(segment: &Segment) -> Option<(u32, u32, u8)> {
-    if segment.flags & (RST | SYN) != 0 {
-        return None;
-    }
-    if segment.flags & ACK != 0 {
-        let fin = u32::from(segment.flags & FIN != 0);
-        Some((
-            segment.ack_num,
-            segment.seq.wrapping_add(segment.payload.len() as u32 + fin),
-            RST | ACK,
-        ))
-    } else {
-        Some((0, 0, RST))
     }
 }
 
@@ -187,51 +159,17 @@ const fn advance_rcv(rcv_nxt: &mut u32, seq: u32, payload_len: usize) {
 }
 
 pub(crate) struct Session {
-    pub(crate) snd_isn: u32,
-    pub(crate) snd_nxt: u32,
-    pub(crate) rcv_nxt: u32,
-    pub(crate) unacked: u32,
-    pub(crate) last_rx: Instant,
+    pub(crate) seq: u32,
+    pub(crate) ack: Option<u32>,
+    pub(crate) first: bool,
 }
 
 impl Session {
-    pub(crate) fn new(client_seq: u32) -> Self {
-        let snd_isn = random();
-        Self {
-            snd_isn,
-            snd_nxt: snd_isn.wrapping_add(1),
-            rcv_nxt: client_seq.wrapping_add(1),
-            unacked: 0,
-            last_rx: Instant::now(),
-        }
-    }
-
-    pub(crate) const fn send_data(&mut self, len: usize) -> (u32, u32) {
-        let seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
-        (seq, self.rcv_nxt)
-    }
-
-    pub(crate) const fn observe(&mut self, seq: u32, len: usize) -> (u32, u32, u32) {
-        advance_rcv(&mut self.rcv_nxt, seq, len);
-        self.unacked = self.unacked.wrapping_add(len as u32);
-        (self.snd_nxt, self.rcv_nxt, self.unacked)
-    }
-
-    pub(crate) const fn reset_unacked(&mut self) {
-        self.unacked = 0;
-    }
-
-    pub(crate) const fn handshake(&self) -> (u32, u32) {
-        (self.snd_isn, self.rcv_nxt)
-    }
-
-    pub(crate) const fn controls(&self) -> (u32, u32) {
-        (self.snd_nxt, self.rcv_nxt)
-    }
-
-    pub(crate) fn is_idle(&self) -> bool {
-        self.last_rx.elapsed() >= Duration::from_secs(300)
+    pub(crate) fn observe(&mut self, segment: &Segment) {
+        let seq = segment
+            .seq
+            .wrapping_add(u32::from(segment.flags & SYN != 0));
+        advance_rcv(self.ack.get_or_insert(seq), seq, segment.payload.len());
     }
 }
 

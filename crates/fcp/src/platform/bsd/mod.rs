@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{HashMap, hash_map::Entry},
     ffi::CString,
     io,
@@ -9,8 +8,8 @@ use std::{
     thread,
 };
 
-use anyhow::{Context as _, Result, bail};
-use etherparse::{Ipv6Header, NetSlice, SlicedPacket};
+use crate::TransportError;
+use etherparse::{Ipv6Header, SlicedPacket};
 use parking_lot::Mutex;
 use pcap::{Active, Capture, Device, Direction, Linktype};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -31,18 +30,23 @@ pub(crate) struct Wire {
 }
 
 fn parse_ip(packet: &[u8], scope_id: u32) -> Option<Segment> {
-    SlicedPacket::from_ip(packet)
-        .ok()
-        .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, scope_id))
+    SlicedPacket::from_ip(packet).ok().and_then(|sliced| {
+        fake_tcp::segment_from_sliced(&sliced, scope_id, bytes::Bytes::copy_from_slice)
+    })
 }
 
 impl Wire {
     #[allow(clippy::single_call_fn)]
-    pub(crate) fn open(local: SocketAddr, remote: SocketAddr) -> Result<Self> {
+    pub(crate) fn open(local: SocketAddr, remote: SocketAddr) -> Result<Self, TransportError> {
         let address = SocketAddr::new(local.ip(), remote.port());
         let mut captures = Vec::new();
         let mut errors = Vec::new();
-        for device in Device::list().context("failed to enumerate capture interfaces")? {
+        for device in Device::list().map_err(|error| {
+            TransportError::Setup(
+                "failed to enumerate capture interfaces".into(),
+                Box::new(error),
+            )
+        })? {
             if !device.flags.is_up()
                 || (!device.flags.is_loopback()
                     && !device.addresses.iter().any(|interface| {
@@ -55,13 +59,23 @@ impl Wire {
             let name = device.name.clone();
             let scope = CString::new(name.as_str())
                 .map_or(0, |scope| unsafe { libc::if_nametoindex(scope.as_ptr()) });
-            let opened = (|| -> Result<CaptureSocket> {
+            let opened = (|| -> Result<CaptureSocket, TransportError> {
                 let mut capture = Capture::from_device(device)
-                    .with_context(|| format!("failed to create FCP capture for {name}"))?
+                    .map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to create FCP capture for {name}"),
+                            Box::new(error),
+                        )
+                    })?
                     .promisc(false)
                     .immediate_mode(true)
                     .open()
-                    .with_context(|| format!("failed to open FCP capture for {name}"))?;
+                    .map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to open FCP capture for {name}"),
+                            Box::new(error),
+                        )
+                    })?;
                 let mut linktype = capture.get_datalink();
                 if !matches!(
                     linktype,
@@ -72,25 +86,47 @@ impl Wire {
                         | Linktype::NULL
                         | Linktype::LOOP
                 ) {
-                    let datalinks = capture
-                        .list_datalinks()
-                        .with_context(|| format!("failed to query capture formats for {name}"))?;
+                    let datalinks = capture.list_datalinks().map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to query capture formats for {name}"),
+                            Box::new(error),
+                        )
+                    })?;
                     let Some(ethernet) = datalinks
                         .into_iter()
                         .find(|linktype| *linktype == Linktype::ETHERNET)
                     else {
-                        bail!("FCP cannot parse the capture format on interface {name}");
+                        return Err(TransportError::Platform(format!(
+                            "FCP cannot parse the capture format on interface {name}"
+                        )));
                     };
-                    capture
-                        .set_datalink(ethernet)
-                        .with_context(|| format!("failed to select Ethernet capture on {name}"))?;
+                    capture.set_datalink(ethernet).map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to select Ethernet capture on {name}"),
+                            Box::new(error),
+                        )
+                    })?;
                     linktype = ethernet;
                 }
                 capture
                     .filter(&format!("tcp port {}", address.port()), true)
-                    .with_context(|| format!("failed to set FCP capture filter on {name}"))?;
+                    .map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to set FCP capture filter on {name}"),
+                            Box::new(error),
+                        )
+                    })?;
                 drop(capture.direction(Direction::In));
-                Ok((capture.setnonblock()?, linktype, scope))
+                Ok((
+                    capture.setnonblock().map_err(|error| {
+                        TransportError::Setup(
+                            format!("failed to set nonblocking capture on {name}"),
+                            Box::new(error),
+                        )
+                    })?,
+                    linktype,
+                    scope,
+                ))
             })();
             match opened {
                 Ok(capture) => captures.push(capture),
@@ -99,12 +135,14 @@ impl Wire {
         }
         if captures.is_empty() {
             if !errors.is_empty() {
-                bail!(
+                return Err(TransportError::Platform(format!(
                     "failed to open any FCP capture interface: {}",
                     errors.join("; ")
-                );
+                )));
             }
-            bail!("no capture interface matches the FCP local address {address}");
+            return Err(TransportError::Platform(format!(
+                "no capture interface matches the FCP local address {address}"
+            )));
         }
         for error in &errors {
             warn!("FCP capture unavailable, continuing with partial coverage: {error}");
@@ -117,21 +155,20 @@ impl Wire {
         })
     }
 
-    pub(crate) fn send_packet(&self, packet: &[u8], dst: SocketAddr) -> io::Result<()> {
+    pub(crate) fn send_packet(
+        &self,
+        packet: &[u8],
+        payload: &[u8],
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> io::Result<()> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "FCP wire stopped",
             ));
         }
-        let source = SlicedPacket::from_ip(packet)
-            .ok()
-            .and_then(|sliced| match sliced.net.as_ref()? {
-                NetSlice::Ipv4(ip) => Some(IpAddr::V4(ip.header().source_addr())),
-                NetSlice::Ipv6(ip) => Some(IpAddr::V6(ip.header().source_addr())),
-                NetSlice::Arp(_) => None,
-            })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FCP IP packet"))?;
+        let source = src.ip();
         if source.is_ipv4() != dst.is_ipv4() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -143,25 +180,25 @@ impl Wire {
             target_os = "macos",
             all(target_os = "netbsd", target_endian = "little")
         ))]
-        let packet = if source.is_ipv4() {
-            let mut packet = packet.to_vec();
+        let adjusted = if source.is_ipv4() {
+            let mut packet =
+                arrayvec::ArrayVec::<u8, 68>::try_from(packet).map_err(io::Error::other)?;
             if let Some(length) = packet.get_mut(2..4) {
                 length.reverse();
             }
             if let Some(offset) = packet.get_mut(6..8) {
                 offset.reverse();
             }
-            Cow::Owned(packet)
+            Some(packet)
         } else {
-            Cow::Borrowed(packet)
+            None
         };
-        #[cfg(not(any(
+        #[cfg(any(
             target_os = "ios",
             target_os = "macos",
             all(target_os = "netbsd", target_endian = "little")
-        )))]
-        let packet = Cow::Borrowed(packet);
-        let packet = packet.as_ref();
+        ))]
+        let packet = adjusted.as_deref().unwrap_or(packet);
         let bytes = if source.is_ipv6() {
             packet.get(Ipv6Header::LEN..).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid FCP IPv6 packet")
@@ -211,11 +248,14 @@ impl Wire {
                     SocketAddr::V6(address)
                 }
             };
-            let result = socket.send_to(bytes, &SockAddr::from(destination));
+            let result = socket.send_to_vectored(
+                &[io::IoSlice::new(bytes), io::IoSlice::new(payload)],
+                &SockAddr::from(destination),
+            );
             drop(sockets);
             result?
         };
-        if sent != bytes.len() {
+        if sent != bytes.len() + payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "partial FCP raw packet send",
@@ -236,7 +276,13 @@ impl Wire {
                     Ok(packet) => match *linktype {
                         Linktype::ETHERNET => SlicedPacket::from_ethernet(packet.data)
                             .ok()
-                            .and_then(|sliced| fake_tcp::segment_from_sliced(&sliced, *scope)),
+                            .and_then(|sliced| {
+                                fake_tcp::segment_from_sliced(
+                                    &sliced,
+                                    *scope,
+                                    bytes::Bytes::copy_from_slice,
+                                )
+                            }),
                         Linktype::RAW | Linktype::IPV4 | Linktype::IPV6 => {
                             parse_ip(packet.data, *scope)
                         }

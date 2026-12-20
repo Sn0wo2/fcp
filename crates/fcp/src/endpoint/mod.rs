@@ -1,13 +1,24 @@
 use std::{fmt, str::FromStr};
 
-use anyhow::{Result, bail};
 use serde::Deserialize;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[allow(clippy::module_name_repetitions)]
+pub enum EndpointError {
+    #[error("expected protocol://host:port")]
+    MissingScheme,
+    #[error("unsupported protocol {0}; use tcp, fcp or udp")]
+    UnsupportedProtocol(String),
+    #[error("expected a host and nonzero port, with IPv6 in brackets")]
+    InvalidAddress,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Protocol {
+    Tcp,
     Fcp,
     Udp,
-    UdpRetry,
 }
 
 #[derive(Debug, Deserialize)]
@@ -18,28 +29,28 @@ pub struct Endpoint {
 }
 
 impl FromStr for Endpoint {
-    type Err = anyhow::Error;
+    type Err = EndpointError;
 
-    fn from_str(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self, EndpointError> {
         let Some((scheme, address)) = value.split_once("://") else {
-            bail!("expected protocol://host:port");
+            return Err(EndpointError::MissingScheme);
         };
         let protocol = match scheme {
+            "tcp" => Protocol::Tcp,
             "fcp" => Protocol::Fcp,
             "udp" => Protocol::Udp,
-            "udp+retry" => Protocol::UdpRetry,
-            _ => bail!("unsupported protocol {scheme}; use fcp, udp or udp+retry"),
+            _ => return Err(EndpointError::UnsupportedProtocol(scheme.to_owned())),
         };
-        if address.is_empty()
-            || address.contains(['/', '?', '#', '@', ' ', '\t', '\r', '\n'])
-            || !address.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
-            })
+        let authority = address
+            .parse::<http::uri::Authority>()
+            .map_err(|_| EndpointError::InvalidAddress)?;
+        if authority.host().is_empty()
+            || address.contains('@')
+            || authority.port_u16().unwrap_or_default() == 0
+            || (authority.host().starts_with('[')
+                && address.parse::<std::net::SocketAddr>().is_err())
         {
-            bail!("expected a host and nonzero port, with IPv6 in brackets");
-        }
-        if address.matches(':').count() > 1 && !address.starts_with('[') {
-            bail!("IPv6 addresses must be enclosed in brackets");
+            return Err(EndpointError::InvalidAddress);
         }
         Ok(Self {
             protocol,
@@ -49,9 +60,9 @@ impl FromStr for Endpoint {
 }
 
 impl TryFrom<String> for Endpoint {
-    type Error = anyhow::Error;
+    type Error = EndpointError;
 
-    fn try_from(value: String) -> Result<Self> {
+    fn try_from(value: String) -> Result<Self, EndpointError> {
         value.parse()
     }
 }
@@ -59,9 +70,9 @@ impl TryFrom<String> for Endpoint {
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let scheme = match self.protocol {
+            Protocol::Tcp => "tcp",
             Protocol::Fcp => "fcp",
             Protocol::Udp => "udp",
-            Protocol::UdpRetry => "udp+retry",
         };
         write!(f, "{scheme}://{}", self.address)
     }

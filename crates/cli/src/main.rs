@@ -8,15 +8,50 @@ use fcp::{
     config::{Config, InboundConfig, OutboundConfig, RouteConfig, RouteRule},
     router::run,
 };
-use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error("outbound timeout must be OUTBOUND=MILLISECONDS")]
+    InvalidTimeout,
+    #[error("duplicate outbound timeout for {0}")]
+    DuplicateTimeout(String),
+    #[error("outbound timeout references an unknown tag")]
+    UnknownTimeoutTag,
+    #[error("route must be INBOUND=OUTBOUND")]
+    InvalidRoute,
+}
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Inbound/outbound FCP fake-TCP and UDP datagram transports with ordered fallback",
+    about = "Native TCP, FCP fake-TCP and UDP datagram transports with ordered fallback",
     after_help = "FCP sends raw TCP/IP packets. Linux and rooted Android need root/CAP_NET_RAW and firewall rules to suppress kernel RSTs; macOS/BSD need raw-packet privileges, libpcap and PF rules; jailbroken iOS needs a root daemon, libpcap/BPF and PF rules; Windows x86/x64 need Administrator and matching WinDivert files, while ARM64 needs ARM64-built WinDivert.dll and WinDivert64.sys. To fall back to plain UDP when FCP is unavailable, add both endpoints to one outbound tag in priority order."
 )]
+#[allow(clippy::struct_excessive_bools)]
 struct Cli {
+    #[arg(long, help = "Linux TCP Fast Open listener")]
+    tfo: bool,
+    #[arg(long, help = "Linux TCP mptcp")]
+    mptcp: bool,
+    #[arg(long, help = "Linux TCP splice")]
+    splice: bool,
+    #[arg(long)]
+    tcp_nodelay: bool,
+    #[arg(long)]
+    keepalive_secs: Option<std::num::NonZeroU32>,
+    #[arg(long)]
+    recv_buffer: Option<std::num::NonZeroU32>,
+    #[arg(long)]
+    send_buffer: Option<std::num::NonZeroU32>,
+    #[arg(long, help = "FCP path MTU in bytes (default: 1500)")]
+    path_mtu: Option<u16>,
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        alias = "bpf",
+        help = "Use eBPF instead of classic BPF for FCP receive filtering"
+    )]
+    ebpf: bool,
     #[arg(
         long,
         required = true,
@@ -43,12 +78,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    let _guard = acta::init(acta::Config::builder().build())?;
     let config = Cli::parse().into_config()?;
     let signal = tokio::spawn(async {
         #[cfg(unix)]
@@ -63,12 +93,23 @@ async fn main() -> Result<()> {
         }
         drop(tokio::signal::ctrl_c().await);
     });
-    run(config, async { signal.await.unwrap_or_default() }).await
+    run(config, async { signal.await.unwrap_or_default() }).await?;
+    Ok(())
 }
 
 impl Cli {
     fn into_config(self) -> Result<Config> {
         let Self {
+            tfo,
+            mptcp,
+            splice,
+            tcp_nodelay,
+            keepalive_secs,
+            recv_buffer,
+            send_buffer,
+            #[cfg(target_os = "linux")]
+            ebpf,
+            path_mtu,
             inbound,
             outbound,
             route,
@@ -77,6 +118,13 @@ impl Cli {
             outbound_timeout_ms,
             max_connections,
         } = self;
+        if let Some(mtu) = path_mtu {
+            fcp::config::set_path_mtu(mtu)?;
+        }
+        #[cfg(target_os = "linux")]
+        if ebpf {
+            fcp::config::enable_socket_ebpf();
+        }
         let inbounds = inbound
             .into_iter()
             .enumerate()
@@ -107,12 +155,10 @@ impl Cli {
         }
         let mut timeouts = HashMap::new();
         for value in outbound_timeout_ms {
-            let (tag, timeout) = value
-                .split_once('=')
-                .context("outbound timeout must be OUTBOUND=MILLISECONDS")?;
+            let (tag, timeout) = value.split_once('=').context(CliError::InvalidTimeout)?;
             ensure!(
                 timeouts.insert(tag.to_owned(), timeout.parse()?).is_none(),
-                "duplicate outbound timeout for {tag}"
+                CliError::DuplicateTimeout(tag.to_owned())
             );
         }
         for outbound in &mut outbounds {
@@ -120,19 +166,24 @@ impl Cli {
                 outbound.connect_timeout_ms = timeout;
             }
         }
-        ensure!(
-            timeouts.is_empty(),
-            "outbound timeout references an unknown tag"
-        );
+        ensure!(timeouts.is_empty(), CliError::UnknownTimeoutTag);
         Ok(Config {
+            network: fcp::config::Network {
+                tfo,
+                mptcp,
+                splice,
+                tcp_nodelay,
+                keepalive_secs,
+                recv_buffer,
+                send_buffer,
+            },
             inbounds,
             route: RouteConfig {
                 rules: route
                     .into_iter()
                     .map(|value| {
-                        let (inbound, outbound) = value
-                            .split_once('=')
-                            .context("route must be INBOUND=OUTBOUND")?;
+                        let (inbound, outbound) =
+                            value.split_once('=').context(CliError::InvalidRoute)?;
                         Ok(RouteRule {
                             inbound: inbound.to_owned(),
                             outbound: outbound.to_owned(),
