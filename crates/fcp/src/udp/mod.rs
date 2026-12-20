@@ -108,7 +108,8 @@ pub(crate) async fn connect(address: SocketAddr) -> Result<Pipe> {
                     Ok(size) => queue.push(buffer.get(..size).unwrap_or_default().to_vec()),
                     Err(error) => {
                         trace!(%error, "udp pipe recv error");
-                        sleep(RETRY_DELAY).await;
+                        queue.close();
+                        break;
                     }
                 }
             }

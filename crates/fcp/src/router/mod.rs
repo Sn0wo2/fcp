@@ -76,6 +76,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             .context("inbound listen address must be numeric IP:port (IPv6 in brackets)")?;
         let accepted = match inbound.listen.protocol {
             Protocol::Fcp => rawtcp::listen(address, config.max_connections).await?,
+            Protocol::UdpRetry => bail!("udp+retry is outbound only"),
             Protocol::Udp => udp::listen(address, config.max_connections).await?,
         };
         let outbound = Arc::clone(routes.get(inbound.tag.as_str()).unwrap_or(&default));
@@ -97,10 +98,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
                     }
                     incoming = accepted.recv() => {
                         let Some(incoming) = incoming else {
-                            break match endpoint.protocol {
-                                Protocol::Fcp => anyhow!("FCP listener stopped"),
-                                Protocol::Udp => anyhow!("udp inbound stopped"),
-                            };
+                            break anyhow!("{endpoint} listener stopped");
                         };
                         let Ok(permit) = slots.clone().try_acquire_owned() else {
                             warn!(%tag, "connection limit reached");
@@ -126,19 +124,38 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
 
 #[allow(clippy::single_call_fn)]
 async fn forward(tag: &str, outbound: &OutboundConfig, incoming: Pipe) -> Result<()> {
-    let (mut endpoint, mut outgoing) = dial(outbound).await?;
+    let count = outbound.endpoints.len();
+    let (mut index, mut endpoint, mut outgoing) = dial(outbound, 0, count).await?;
+    let mut pending = None;
+    let mut remaining = count;
     let mut idle_redials = 0;
     loop {
         let mut saw_traffic = false;
+        let mut deadline = None;
+        let mut replay = pending.take();
         let reason = loop {
             tokio::select! {
-                received = incoming.recv() => {
+                _ = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break anyhow!("udp reply timeout"),
+                received = async {
+                    if replay.is_some() { replay.take() } else { incoming.recv().await }
+                } => {
                     let Some(data) = received else {
                         info!(inbound = %tag, outbound = %endpoint, "datagram forwarding finished");
                         return Ok(());
                     };
                     saw_traffic = true;
-                    if let Err(error) = outgoing.send(&data).await {
+                    let sent = outgoing.send(&data).await;
+                    if matches!(endpoint.protocol, Protocol::UdpRetry) && pending.is_none() {
+                        pending = Some(data);
+                        deadline = Some(tokio::time::Instant::now() + Duration::from_millis(outbound.connect_timeout_ms));
+                    }
+                    if let Err(error) = sent {
                         break anyhow::Error::from(error);
                     }
                 }
@@ -146,11 +163,22 @@ async fn forward(tag: &str, outbound: &OutboundConfig, incoming: Pipe) -> Result
                     let Some(data) = received else {
                         break anyhow!("outbound datagram session closed");
                     };
+                    pending = None;
+                    deadline = None;
+                    remaining = count;
                     incoming.send(&data).await?;
                 }
             }
         };
         drop(outgoing);
+        if pending.is_some() {
+            remaining -= 1;
+            if remaining == 0 {
+                return Err(reason.context("no responsive outbound"));
+            }
+        } else {
+            remaining = count;
+        }
         idle_redials = if saw_traffic { 0 } else { idle_redials + 1 };
         if idle_redials > 3 {
             warn!(inbound = %tag, outbound = %endpoint, redials = idle_redials, "outbound session closed repeatedly without client traffic");
@@ -158,9 +186,15 @@ async fn forward(tag: &str, outbound: &OutboundConfig, incoming: Pipe) -> Result
         }
         info!(inbound = %tag, outbound = %endpoint, reason = %format!("{reason:#}"), "re-establishing outbound session");
         let mut failures = 0;
-        (endpoint, outgoing) = loop {
-            match dial(outbound).await {
-                Ok(dialed) => break dialed,
+        let start = (index + 1) % count;
+        (index, endpoint, outgoing) = loop {
+            match dial(outbound, start, remaining).await {
+                Ok((next, target, pipe)) => {
+                    if pending.is_some() {
+                        remaining -= (next + count - start) % count;
+                    }
+                    break (next, target, pipe);
+                }
                 Err(error) => {
                     failures += 1;
                     if failures >= 5 {
@@ -176,10 +210,21 @@ async fn forward(tag: &str, outbound: &OutboundConfig, incoming: Pipe) -> Result
     }
 }
 
-async fn dial(outbound: &OutboundConfig) -> Result<(&Endpoint, Pipe)> {
+async fn dial(
+    outbound: &OutboundConfig,
+    start: usize,
+    limit: usize,
+) -> Result<(usize, &Endpoint, Pipe)> {
     let connect_timeout = Duration::from_millis(outbound.connect_timeout_ms);
     let mut errors = Vec::new();
-    for endpoint in &outbound.endpoints {
+    for (index, endpoint) in outbound
+        .endpoints
+        .iter()
+        .enumerate()
+        .cycle()
+        .skip(start)
+        .take(limit)
+    {
         let attempt = async {
             let mut attempts = JoinSet::new();
             for address in lookup_host(&endpoint.address)
@@ -191,7 +236,7 @@ async fn dial(outbound: &OutboundConfig) -> Result<(&Endpoint, Pipe)> {
                 attempts.spawn(async move {
                     match protocol {
                         Protocol::Fcp => rawtcp::connect(address).await,
-                        Protocol::Udp => udp::connect(address).await,
+                        Protocol::Udp | Protocol::UdpRetry => udp::connect(address).await,
                     }
                 });
             }
@@ -208,7 +253,7 @@ async fn dial(outbound: &OutboundConfig) -> Result<(&Endpoint, Pipe)> {
         let reason = match timeout(connect_timeout, attempt).await {
             Ok(Ok(pipe)) => {
                 info!(transport = %endpoint, "outbound transport ready");
-                return Ok((endpoint, pipe));
+                return Ok((index, endpoint, pipe));
             }
             Ok(Err(error)) => format!("{error:#}"),
             Err(_) => format!("connect exceeded {connect_timeout:?}"),

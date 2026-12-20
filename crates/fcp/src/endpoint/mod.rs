@@ -7,6 +7,7 @@ use serde::Deserialize;
 pub(crate) enum Protocol {
     Fcp,
     Udp,
+    UdpRetry,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,7 +27,8 @@ impl FromStr for Endpoint {
         let protocol = match scheme {
             "fcp" => Protocol::Fcp,
             "udp" => Protocol::Udp,
-            _ => bail!("unsupported protocol {scheme}; use fcp or udp"),
+            "udp+retry" => Protocol::UdpRetry,
+            _ => bail!("unsupported protocol {scheme}; use fcp, udp or udp+retry"),
         };
         if address.is_empty()
             || address.contains(['/', '?', '#', '@', ' ', '\t', '\r', '\n'])
@@ -59,6 +61,7 @@ impl fmt::Display for Endpoint {
         let scheme = match self.protocol {
             Protocol::Fcp => "fcp",
             Protocol::Udp => "udp",
+            Protocol::UdpRetry => "udp+retry",
         };
         write!(f, "{scheme}://{}", self.address)
     }
