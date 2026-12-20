@@ -61,13 +61,13 @@ archives:
     files:
       - "LICENS[E]"
       - "README.m[d]"
-      - src: '{{ if eq .Os "windows" }}vendor/windivert/WinDivert.dll{{ else }}{{ .Os }}.__no_match{{ end }}'
+      - src: '{{ if eq .Os "windows" }}vendor/windivert/WinDivert.dll{{ else }}{{ .Os }}.__no_match*{{ end }}'
         dst: .
         strip_parent: true
-      - src: '{{ if eq .Os "windows" }}vendor/windivert/WinDivert64.sys{{ else }}{{ .Os }}.__no_match{{ end }}'
+      - src: '{{ if eq .Os "windows" }}vendor/windivert/WinDivert64.sys{{ else }}{{ .Os }}.__no_match*{{ end }}'
         dst: .
         strip_parent: true
-      - src: '{{ if eq .Os "windows" }}vendor/windivert/WINDIVERT-LICENSE.txt{{ else }}{{ .Os }}.__no_match{{ end }}'
+      - src: '{{ if eq .Os "windows" }}vendor/windivert/WINDIVERT-LICENSE.txt{{ else }}{{ .Os }}.__no_match*{{ end }}'
         dst: .
         strip_parent: true
 
