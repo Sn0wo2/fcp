@@ -78,7 +78,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _guard = acta::init(acta::Config::builder().build())?;
+    tracing_subscriber::fmt()
+        .try_init()
+        .map_err(anyhow::Error::from_boxed)?;
     let config = Cli::parse().into_config()?;
     let signal = tokio::spawn(async {
         #[cfg(unix)]
