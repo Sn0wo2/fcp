@@ -8,7 +8,9 @@ use serde::Deserialize;
 pub enum EndpointError {
     #[error("expected protocol://host:port")]
     MissingScheme,
-    #[error("unsupported protocol {0}; use tcp, fcp or udp")]
+    #[error(
+        "unsupported protocol {0}; use tcp, fcp, fcp+repair or udp, with optional +retry on datagram outbounds"
+    )]
     UnsupportedProtocol(String),
     #[error("expected a host and nonzero port, with IPv6 in brackets")]
     InvalidAddress,
@@ -17,7 +19,7 @@ pub enum EndpointError {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Protocol {
     Tcp,
-    Fcp,
+    Fcp { repair: bool },
     Udp,
 }
 
@@ -25,6 +27,7 @@ pub(crate) enum Protocol {
 #[serde(try_from = "String")]
 pub struct Endpoint {
     pub(crate) protocol: Protocol,
+    pub(crate) retry: bool,
     pub(crate) address: String,
 }
 
@@ -35,9 +38,11 @@ impl FromStr for Endpoint {
         let Some((scheme, address)) = value.split_once("://") else {
             return Err(EndpointError::MissingScheme);
         };
-        let protocol = match scheme {
-            "tcp" => Protocol::Tcp,
-            "fcp" => Protocol::Fcp,
+        let retry = scheme.ends_with("+retry");
+        let protocol = match scheme.strip_suffix("+retry").unwrap_or(scheme) {
+            "tcp" if !retry => Protocol::Tcp,
+            "fcp" => Protocol::Fcp { repair: false },
+            "fcp+repair" => Protocol::Fcp { repair: true },
             "udp" => Protocol::Udp,
             _ => return Err(EndpointError::UnsupportedProtocol(scheme.to_owned())),
         };
@@ -54,6 +59,7 @@ impl FromStr for Endpoint {
         }
         Ok(Self {
             protocol,
+            retry,
             address: address.to_owned(),
         })
     }
@@ -71,9 +77,11 @@ impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let scheme = match self.protocol {
             Protocol::Tcp => "tcp",
-            Protocol::Fcp => "fcp",
+            Protocol::Fcp { repair: false } => "fcp",
+            Protocol::Fcp { repair: true } => "fcp+repair",
             Protocol::Udp => "udp",
         };
-        write!(f, "{scheme}://{}", self.address)
+        let retry = if self.retry { "+retry" } else { "" };
+        write!(f, "{scheme}{retry}://{}", self.address)
     }
 }

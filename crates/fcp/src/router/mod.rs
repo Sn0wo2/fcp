@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use crate::{
     config::{Config, Network, OutboundConfig},
     endpoint::{Endpoint, Protocol},
-    pipe::Pipe,
+    pipe::{Client, Pipe},
     rawtcp, udp,
 };
 
@@ -16,6 +16,8 @@ use crate::{
 pub enum RouterError {
     #[error("TCP streams cannot be routed to or from datagram transports")]
     MixedTransport,
+    #[error("+retry is outbound only")]
+    RetryInbound,
     #[error("splice, mptcp and tfo require Linux")]
     LinuxOnly,
     #[error("max_connections must be between 1 and 65536")]
@@ -117,6 +119,9 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let mut workers = JoinSet::new();
     let mut listeners: Vec<(String, Endpoint, _, _)> = Vec::new();
     for inbound in config.inbounds {
+        if inbound.listen.retry {
+            return Err(RouterError::RetryInbound);
+        }
         if inbound.tag.is_empty() {
             return Err(RouterError::EmptyInboundTag);
         }
@@ -140,8 +145,15 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
                 socket.bind(address)?;
                 Transport::Tcp(socket.listen(1024)?)
             }
-            Protocol::Fcp => Transport::Datagram(
-                rawtcp::listen(address, config.max_connections, &mut workers).await?,
+            Protocol::Fcp { repair } => Transport::Datagram(
+                rawtcp::listen(
+                    address,
+                    config.max_connections,
+                    &mut workers,
+                    network,
+                    repair,
+                )
+                .await?,
             ),
             Protocol::Udp => Transport::Datagram(
                 udp::listen(address, config.max_connections, &mut workers, network).await?,
@@ -223,79 +235,122 @@ async fn forward(
     let connect_timeout = Duration::from_millis(outbound.connect_timeout_ms);
     let mut errors = Vec::new();
     let mut endpoints = outbound.endpoints.iter();
-    let mut outgoing = loop {
-        let Some(endpoint) = endpoints.next() else {
-            return Err(RouterError::AllFailed(errors.join("; ")));
-        };
+    let mut replay = None;
+    let invalid = |error: &std::io::Error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            return true;
+        }
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(10_040) {
+            return true;
+        }
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::EMSGSIZE) {
+            return true;
+        }
+        false
+    };
+    while let Some(endpoint) = endpoints.next() {
         let attempt = async {
-            let protocol = endpoint.protocol;
-            let connect = move |address| async move {
-                match protocol {
-                    Protocol::Udp => Ok(udp::connect(address, network).await?),
-                    Protocol::Fcp => Ok(rawtcp::connect(address).await?),
-                    Protocol::Tcp => Err(RouterError::MixedTransport),
-                }
-            };
-            if let Ok(address) = endpoint.address.parse::<SocketAddr>() {
-                return connect(address).await;
-            }
-            let mut attempts = JoinSet::new();
-            for address in lookup_host(&endpoint.address)
+            let addresses = lookup_host(&endpoint.address)
                 .await
-                .map_err(|error| RouterError::Resolve(endpoint.address.clone(), error))?
-                .take(16)
-            {
-                attempts.spawn(connect(address));
-            }
+                .map_err(|error| RouterError::Resolve(endpoint.address.clone(), error))?;
             let mut failures = Vec::new();
-            while let Some(result) = attempts.join_next().await {
+            for address in addresses.take(16) {
+                let result = match endpoint.protocol {
+                    Protocol::Udp => udp::connect(address, network).await,
+                    Protocol::Fcp { repair } => rawtcp::connect(address, network, repair).await,
+                    Protocol::Tcp => return Err(RouterError::MixedTransport),
+                };
                 match result {
-                    Ok(Ok(pipe)) => return Ok(pipe),
-                    Ok(Err(error)) => failures.push(format!("{error:#}")),
-                    Err(error) => failures.push(error.to_string()),
+                    Ok(pipe) => return Ok(pipe),
+                    Err(error) => failures.push(format!("{address}: {error:#}")),
                 }
             }
             Err(RouterError::NoAddress(failures.join("; ")))
         };
-        let reason = match timeout(connect_timeout, attempt).await {
-            Ok(Ok(pipe)) => {
-                info!(transport = %endpoint, "outbound transport ready");
-                break pipe;
+        let mut outgoing = match timeout(connect_timeout, attempt)
+            .await
+            .map_err(|_| format!("connect exceeded {connect_timeout:?}"))
+            .and_then(|result| result.map_err(|error| format!("{error:#}")))
+        {
+            Ok(pipe) => pipe,
+            Err(reason) => {
+                warn!(transport = %endpoint, %reason, "transport failed");
+                errors.push(format!("{endpoint}: {reason}"));
+                continue;
             }
-            Ok(Err(error)) => format!("{error:#}"),
-            Err(_) => format!("connect exceeded {connect_timeout:?}"),
         };
-        warn!(transport = %endpoint, %reason, "transport failed; trying next");
-        errors.push(format!("{endpoint}: {reason}"));
-    };
-    let mut reply = bytes::BytesMut::new();
-    loop {
-        let sent = tokio::select! {
-            received = incoming.recv() => {
-                let Some(data) = received else { return Ok(()); };
-                outgoing.send(&data).await
-            }
-            received = async {
-                if let Pipe::Connected(socket) = &outgoing {
-                    reply.clear();
-                    reply.reserve(crate::utils::RECV_BUFFER);
-                    socket.recv_buf(&mut reply).await?;
-                    Ok(None)
-                } else {
-                    outgoing.recv().await.map(Some).ok_or(RouterError::SessionClosed)
+        info!(transport = %endpoint, "outbound transport ready");
+        let mut awaiting = endpoint.retry && endpoints.len() != 0;
+        let mut initial = replay.take();
+        let mut timer = std::pin::pin!(None::<tokio::time::Sleep>);
+        let reason = loop {
+            let error = tokio::select! {
+                received = async {
+                    if let Some(data) = initial.take() {
+                        Some((data, None))
+                    } else {
+                        incoming.recv().await.map(|(data, permit)| (data, Some(permit)))
+                    }
+                } => {
+                    let Some((data, _permit)) = received else { return Ok(()) };
+                    match outgoing.send(&data).await {
+                        Ok(()) => {
+                            if endpoints.len() == 0
+                                && let Client::Udp { socket, .. } = &outgoing
+                            {
+                                incoming.enable_direct(socket);
+                            }
+                            if awaiting && replay.is_none() {
+                                replay = Some(data);
+                                timer.set(Some(tokio::time::sleep(connect_timeout)));
+                            }
+                            continue;
+                        }
+                        Err(error) if invalid(&error) => error,
+                        Err(error) => {
+                            if replay.is_none() {
+                                replay = Some(data);
+                            }
+                            break error.to_string();
+                        }
+                    }
                 }
-            } => incoming.send(received?.as_deref().unwrap_or(&reply)).await,
-        };
-        if let Err(error) = sent {
-            if error.kind() != std::io::ErrorKind::InvalidInput {
-                return Err(error.into());
-            }
+                received = outgoing.recv(), if initial.is_none() => {
+                    let data = match received {
+                        Ok(Some(data)) => data,
+                        Ok(None) => break RouterError::SessionClosed.to_string(),
+                        Err(error) => break error.to_string(),
+                    };
+                    if awaiting {
+                        awaiting = false;
+                        replay = None;
+                        timer.set(None);
+                    }
+                    match incoming.send(data).await {
+                        Ok(()) => continue,
+                        Err(error) if invalid(&error) => error,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                () = async {
+                    if let Some(deadline) = timer.as_mut().as_pin_mut() {
+                        deadline.await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => break format!("first reply exceeded {connect_timeout:?}"),
+            };
             let dropped = crate::INVALID_DATAGRAMS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .wrapping_add(1);
             if dropped.is_power_of_two() {
-                warn!(%error,dropped,"invalid datagram dropped");
+                warn!(%error, dropped, "invalid datagram dropped");
             }
-        }
+        };
+        warn!(transport = %endpoint, %reason, "outbound transport failed");
+        errors.push(format!("{endpoint}: {reason}"));
     }
+    Err(RouterError::AllFailed(errors.join("; ")))
 }

@@ -1,7 +1,7 @@
 cfg_if::cfg_if! {
     if #[cfg(any(target_os = "linux", target_os = "android"))] {
         mod linux;
-        pub(crate) use linux::Wire;
+        pub(crate) use linux::{Capture, Wire};
     } else if #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -11,16 +11,16 @@ cfg_if::cfg_if! {
         target_os = "dragonfly"
     ))] {
         mod bsd;
-        pub(crate) use bsd::Wire;
+        pub(crate) use bsd::{Capture, Wire};
     } else if #[cfg(all(
         target_os = "windows",
         any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
     ))] {
         mod windows;
-        pub(crate) use windows::Wire;
+        pub(crate) use windows::{Capture, Wire};
     } else {
         mod unsupported;
-        pub(crate) use unsupported::Wire;
+        pub(crate) use unsupported::{Capture, Wire};
     }
 }
 

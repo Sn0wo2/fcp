@@ -25,7 +25,7 @@ enum CliError {
 #[command(
     version,
     about = "Native TCP, FCP fake-TCP and UDP datagram transports with ordered fallback",
-    after_help = "FCP sends raw TCP/IP packets. Linux and rooted Android need root/CAP_NET_RAW and firewall rules to suppress kernel RSTs; macOS/BSD need raw-packet privileges, libpcap and PF rules; jailbroken iOS needs a root daemon, libpcap/BPF and PF rules; Windows x86/x64 need Administrator and matching WinDivert files, while ARM64 needs ARM64-built WinDivert.dll and WinDivert64.sys. To fall back to plain UDP when FCP is unavailable, add both endpoints to one outbound tag in priority order."
+    after_help = "FCP uses raw TCP/IP packets. Linux and rooted Android require root or CAP_NET_RAW plus firewall rules to suppress kernel RSTs. macOS and BSD require raw-packet privileges, libpcap and PF rules. Jailbroken iOS needs a root daemon, libpcap/BPF and PF rules. Windows requires elevated privileges and matching WinDivert files, including ARM64 builds on ARM64. To fall back to UDP when FCP is unavailable, add both endpoints to one outbound tag in priority order."
 )]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
@@ -55,13 +55,13 @@ struct Cli {
     #[arg(
         long,
         required = true,
-        help = "Inbound endpoint, optionally TAG=ENDPOINT; repeat for multiple listeners"
+        help = "Inbound endpoint, optionally TAG=ENDPOINT. Repeat for multiple listeners. Use fcp+repair:// on both ends for one retransmission per missing datagram using reverse traffic. First, last, empty and one-way datagrams may remain lost."
     )]
     inbound: Vec<String>,
     #[arg(
         long,
         required = true,
-        help = "Outbound endpoint, optionally TAG=ENDPOINT; repeat each tag in fallback order (e.g. out=fcp://host:443 then out=udp://host:443)"
+        help = "Outbound endpoint, optionally TAG=ENDPOINT. Repeat a tag in fallback order. Append +retry to fcp, fcp+repair or udp to replay the first datagram on the next endpoint if the first reply times out. Use +retry and +repair only for replay-safe traffic."
     )]
     outbound: Vec<String>,
     #[arg(long, value_name = "INBOUND=OUTBOUND")]

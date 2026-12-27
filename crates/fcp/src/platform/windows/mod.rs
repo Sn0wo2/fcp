@@ -4,12 +4,16 @@ use std::{
     mem::size_of,
     net::SocketAddr,
     os::windows::io::RawHandle,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::TransportError;
-use etherparse::SlicedPacket;
+use etherparse::{Ipv4Header, Ipv6Header, SlicedPacket, TcpHeader};
 use libloading::Library;
+use tokio::sync::mpsc;
 
 use crate::{
     rawtcp::fake_tcp::{self, Segment},
@@ -30,7 +34,11 @@ pub(crate) struct Wire {
     close: unsafe extern "C" fn(RawHandle) -> i32,
     handle: RawHandle,
     stopped: AtomicBool,
-    endpoint: SocketAddr,
+}
+
+pub(crate) struct Capture {
+    wire: Arc<Wire>,
+    segments: mpsc::Receiver<Segment>,
 }
 
 unsafe impl Send for Wire {}
@@ -56,21 +64,13 @@ fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, TransportError> {
     })?)
 }
 
-fn endpoint_filter(family: &str, endpoint: SocketAddr) -> String {
-    let (ip, port) = (endpoint.ip(), endpoint.port());
-    if ip.is_unspecified() {
-        format!("(tcp.SrcPort == {port} or tcp.DstPort == {port})")
-    } else {
-        format!(
-            "((tcp.SrcPort == {port} and {family}.SrcAddr == {ip}) or \
-             (tcp.DstPort == {port} and {family}.DstAddr == {ip}))"
-        )
-    }
-}
-
 impl Wire {
     #[allow(clippy::single_call_fn)]
-    pub(crate) fn open(local: SocketAddr, remote: SocketAddr) -> Result<Self, TransportError> {
+    pub(crate) fn open(
+        local: SocketAddr,
+        remote: SocketAddr,
+        _network: crate::config::Network,
+    ) -> Result<(Arc<Self>, Capture), TransportError> {
         let library_path = std::env::current_exe()
             .map_err(|error| {
                 TransportError::Setup(
@@ -88,13 +88,30 @@ impl Wire {
         let send = symbol(&library, "WinDivertSend")?;
         let shutdown = symbol(&library, "WinDivertShutdown")?;
         let close = symbol(&library, "WinDivertClose")?;
-        let family = if local.is_ipv6() { "ipv6" } else { "ip" };
-        let filter = CString::new(format!(
-            "{family} and tcp and {} and {}",
-            endpoint_filter(family, local),
-            endpoint_filter(family, remote)
-        ))
-        .map_err(|error| {
+        let (family, options, ip_len) = if local.is_ipv6() {
+            ("ipv6", "ipv6.NextHdr != 6", Ipv6Header::LEN)
+        } else {
+            ("ip", "ip.HdrLength != 5", Ipv4Header::MIN_LEN)
+        };
+        let offset = ip_len + TcpHeader::MIN_LEN;
+        let mut filter = format!(
+            "{family} and tcp and (inbound or loopback) and tcp.DstPort == {} \
+             and tcp.Psh and tcp.HdrLength == {} and ({options} or packet32[{offset}b] == {:#x})",
+            local.port(),
+            fake_tcp::TCP_LEN / 4,
+            u32::from_be_bytes(fake_tcp::MARKER)
+        );
+        if !local.ip().is_unspecified() {
+            filter.push_str(&format!(" and {family}.DstAddr == {}", local.ip()));
+        }
+        if remote != local {
+            filter.push_str(&format!(
+                " and {family}.SrcAddr == {} and tcp.SrcPort == {}",
+                remote.ip(),
+                remote.port()
+            ));
+        }
+        let filter = CString::new(filter).map_err(|error| {
             TransportError::Setup(
                 "failed to build the FCP WinDivert filter".into(),
                 Box::new(error),
@@ -105,7 +122,7 @@ impl Wire {
             let error = io::Error::last_os_error();
             return Err(match error.kind() {
                 io::ErrorKind::PermissionDenied => TransportError::Setup(
-                    "FCP requires Administrator and WinDivert".into(),
+                    "FCP requires elevated privileges and WinDivert".into(),
                     Box::new(error),
                 ),
                 io::ErrorKind::NotFound => TransportError::Setup(
@@ -120,7 +137,7 @@ impl Wire {
                 ),
             });
         }
-        Ok(Self {
+        let wire = Arc::new(Self {
             _library: library,
             recv,
             send,
@@ -128,16 +145,30 @@ impl Wire {
             close,
             handle,
             stopped: AtomicBool::new(false),
-            endpoint: local,
-        })
+        });
+        let (tx, segments) = mpsc::channel(256);
+        std::thread::Builder::new()
+            .name("fcp-capture".to_owned())
+            .spawn({
+                let wire = wire.clone();
+                move || wire.capture(tx)
+            })
+            .map_err(|error| {
+                TransportError::Setup(
+                    "failed to spawn the FCP capture thread".into(),
+                    Box::new(error),
+                )
+            })?;
+        Ok((wire.clone(), Capture { wire, segments }))
     }
 
-    pub(crate) fn send_packet(
+    #[allow(clippy::unused_async)]
+    pub(crate) async fn send_packet(
         &self,
         packet: &[u8],
         payload: &[u8],
         _src: SocketAddr,
-        _dst: SocketAddr,
+        dst: SocketAddr,
     ) -> io::Result<()> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -145,8 +176,13 @@ impl Wire {
                 "FCP wire stopped",
             ));
         }
-        let mut address = WinDivertAddress::default();
-        address.bitfields |= 1 << 17;
+        let address = WinDivertAddress {
+            bitfields: (1 << 17)
+                | (u32::from(dst.is_ipv6()) << 20)
+                | (u32::from(dst.is_ipv4()) << 21)
+                | (1 << 22),
+            ..WinDivertAddress::default()
+        };
         if payload.is_empty() {
             return self.inject(packet, &address);
         }
@@ -160,12 +196,8 @@ impl Wire {
         })
     }
 
-    pub(crate) fn capture(&self, mut deliver: impl FnMut(Segment) -> bool) {
+    fn capture(&self, tx: mpsc::Sender<Segment>) {
         let mut buffer = bytes::BytesMut::new();
-        let local = |candidate: SocketAddr| {
-            candidate.port() == self.endpoint.port()
-                && (self.endpoint.ip().is_unspecified() || candidate.ip() == self.endpoint.ip())
-        };
         loop {
             if !buffer.try_reclaim(RECV_BUFFER) {
                 buffer = bytes::BytesMut::with_capacity(RECV_BUFFER * 2);
@@ -197,35 +229,21 @@ impl Wire {
                 buffer.set_len(size);
             }
             let packet = buffer.split_to(size).freeze();
-            let outbound = address.bitfields & (1 << 17) != 0;
-            let loopback = address.bitfields & (1 << 18) != 0;
-            let impostor = address.bitfields & (1 << 19) != 0;
-            let owned = SlicedPacket::from_ip(&packet)
-                .ok()
-                .and_then(|sliced| {
-                    fake_tcp::segment_from_sliced(&sliced, 0, |data| packet.slice_ref(data))
-                })
-                .filter(|segment| {
-                    if loopback {
-                        local(segment.src) || local(segment.dst)
-                    } else {
-                        local(if outbound { segment.src } else { segment.dst })
-                    }
-                });
+            let scope = address.data.first().copied().unwrap_or_default() as u32;
+            let owned = SlicedPacket::from_ip(&packet).ok().and_then(|sliced| {
+                fake_tcp::segment_from_sliced(&sliced, scope, |data| packet.slice_ref(data))
+            });
             if let Some(segment) = owned {
-                if !deliver(segment) {
-                    return;
+                match tx.try_send(segment) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        crate::QueueOverflow::Datagram.record()
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
                 }
-            } else if !impostor && let Err(error) = self.inject(&packet, &address) {
-                tracing::warn!(%error,"WinDivert reinjection failed");
+            } else if let Err(error) = self.inject(&packet, &address) {
+                tracing::warn!(%error, "WinDivert reinjection failed");
             }
-        }
-    }
-
-    pub(crate) fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        unsafe {
-            (self.shutdown)(self.handle, 1);
         }
     }
 
@@ -250,9 +268,23 @@ impl Wire {
     }
 }
 
+impl Capture {
+    pub(crate) async fn recv(&mut self) -> Option<Segment> {
+        self.segments.recv().await
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.wire.stopped.store(true, Ordering::Relaxed);
+        unsafe {
+            (self.wire.shutdown)(self.wire.handle, 1);
+        }
+    }
+}
+
 impl Drop for Wire {
     fn drop(&mut self) {
-        self.stop();
         unsafe {
             (self.close)(self.handle);
         }
